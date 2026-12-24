@@ -1,0 +1,897 @@
+//! Paths, saved settings, and the "start with Windows" entry.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::System::Registry::*;
+
+use crate::win::wide;
+
+/// No model chosen yet: the first one found is used.
+pub const PRESET: &str = "";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+const RUN_VALUE: &str = "QwkTray";
+/// its name before it was renamed
+const OLD_RUN_VALUE: &str = "Qwen Tray";
+
+impl Settings {
+    /// What a state is called on screen: ready (model loaded), unloaded, loading, working (answering), down.
+    pub fn status_word(&self, state: &str) -> String {
+        if let Some(w) = self.status_words.get(state).filter(|w| !w.trim().is_empty()) {
+            return w.chars().take(20).collect();
+        }
+        // `status_names`: the sets there were before each state had its own choice
+        match (state, self.status_names.as_str()) {
+            ("ready", "loaded") => "Loaded",
+            ("ready", "idle") => "Active",
+            ("ready", _) => "Online",
+            ("unloaded", "loaded") => "Unloaded",
+            ("unloaded", "idle") => "Idle",
+            ("unloaded", _) => "Standby",
+            ("loading", _) => "Loading",
+            ("working", _) => "Working",
+            (_, "loaded") => "Stopped",
+            _ => "Offline",
+        }
+        .into()
+    }
+
+    /// What a model is called on screen: the user's name for it, else its id ("llama:" dropped).
+    pub fn model_label(&self, id: &str) -> String {
+        match self.model_names.get(id) {
+            Some(n) if !n.trim().is_empty() => n.clone(),
+            _ => match self.services.iter().find(|v| v.id == id && !v.label.trim().is_empty()) {
+                Some(v) => v.label.clone(),
+                None => id.strip_prefix(LLAMA_PREFIX).unwrap_or(id).to_string(),
+            },
+        }
+    }
+}
+
+pub struct Paths {
+    pub exe: PathBuf,
+    pub log_dir: PathBuf,
+    pub settings: PathBuf,
+    pub strata: PathBuf,
+    pub opencode: PathBuf,
+    /// Strata's launch config for the preset (the file `strata launch` writes and reads back next start)
+    pub launch_cfg: PathBuf,
+    pub port: u16,
+    /// the Strata launch preset in use
+    pub preset: String,
+    /// QwkChat, when it sits next to the tray
+    pub chat: PathBuf,
+    /// set when the model in use is a llama.cpp one (preset "llama:<name>")
+    pub llama: Option<LlamaModel>,
+}
+
+impl Paths {
+    pub fn discover() -> Self {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("QwkTray.exe"));
+        let app_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        let log_dir = app_dir.join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+        // not looked for here: see `look`
+        let strata = local.join(r"Strata\terminal\current\bin\strata.cmd");
+        let mut p = Self {
+            settings: app_dir.join("tray-settings.json"),
+            opencode: PathBuf::new(),
+            exe,
+            launch_cfg: PathBuf::new(),
+            log_dir,
+            strata,
+            port: 8080,
+            preset: String::new(),
+            // QwkChat, or by its name before it was renamed
+            chat: Some(app_dir.join("QwkChat.exe")).filter(|p| p.is_file()).unwrap_or_else(|| app_dir.join("QwenChat.exe")),
+            llama: None,
+        };
+        p.use_preset(PRESET);
+        p
+    }
+
+    /// Find the programs the settings allow looking for (the first-run page asks).
+    pub fn look(&mut self, s: &Settings) {
+        if s.may_look(crate::setup::STRATA) {
+            if let Some(p) = crate::setup::strata() {
+                self.strata = p;
+            }
+        }
+        self.opencode = if s.may_look(crate::setup::OPENCODE) { crate::setup::opencode() } else { PathBuf::new() };
+    }
+
+    /// Point at another launch preset: its config file and port.
+    /// Point at a model by its list name: a Strata preset, or "llama:<name>" from Settings' llama.cpp models.
+    pub fn use_model(&mut self, name: &str, s: &Settings) {
+        if let Some(m) = name.strip_prefix(LLAMA_PREFIX).and_then(|n| s.llama_models.iter().find(|m| m.name == n)) {
+            self.preset = name.to_string();
+            self.port = m.port;
+            self.llama = Some(m.clone());
+            return;
+        }
+        self.use_preset(if name.starts_with(LLAMA_PREFIX) { PRESET } else { name });
+        self.port = s.strata_port; // passed as --port at each start
+    }
+
+    pub fn use_preset(&mut self, name: &str) {
+        self.llama = None;
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+        self.launch_cfg = local.join(format!(r"Strata\launch\{name}.json"));
+        self.port = std::fs::read_to_string(&self.launch_cfg)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("port").and_then(|p| p.as_u64()))
+            .map(|p| p as u16)
+            .unwrap_or(8080);
+        self.preset = name.to_string();
+    }
+}
+
+pub const LLAMA_PREFIX: &str = "llama:";
+
+/// A GGUF model run by llama.cpp's llama-server (Settings › General › llama.cpp models).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct LlamaModel {
+    pub name: String,
+    pub gguf: PathBuf,
+    /// context in tokens
+    pub ctx: u32,
+    /// layers on the GPU (999: all)
+    pub gpu_layers: i32,
+    /// keep the MoE experts in RAM: how a big MoE model fits 12 GB
+    pub cpu_moe: bool,
+    /// with cpu_moe: how many layers' experts go to RAM (the first N, --n-cpu-moe); 0: all of them (--cpu-moe)
+    pub cpu_moe_layers: u32,
+    pub port: u16,
+    /// anything else for llama-server, edited in tray-settings.json
+    pub args: Vec<String>,
+    /// its picture and sound file (--mmproj) while that's switched off: args has it otherwise
+    pub mmproj_off: PathBuf,
+    /// the model folder it was found in ("": added by hand); it follows that folder's rescans
+    pub source: String,
+}
+
+impl Default for LlamaModel {
+    fn default() -> Self {
+        Self { name: String::new(), gguf: PathBuf::new(), ctx: 16384, gpu_layers: 999, cpu_moe: false, cpu_moe_layers: 0, port: 8081, args: vec![], mmproj_off: PathBuf::new(), source: String::new() }
+    }
+}
+
+/// llama-server's switch for it.
+const NO_OFFLOAD: &str = "--no-mmproj-offload";
+
+impl LlamaModel {
+    /// Where the file for pictures and sound is in its arguments.
+    fn mmproj_at(&self) -> Option<usize> {
+        self.args.iter().position(|a| a == "--mmproj" || a == "-mm").filter(|i| i + 1 < self.args.len())
+    }
+
+    /// The file it reads pictures and sound with, and whether it's on. None: it has none.
+    pub fn senses(&self) -> Option<(PathBuf, bool)> {
+        match self.mmproj_at() {
+            Some(i) => Some((PathBuf::from(&self.args[i + 1]), true)),
+            None => (!self.mmproj_off.as_os_str().is_empty()).then(|| (self.mmproj_off.clone(), false)),
+        }
+    }
+
+    /// That file is kept in normal RAM and worked with on the CPU: slower with pictures and sound, more room on the GPU.
+    pub fn senses_in_ram(&self) -> bool {
+        self.args.iter().any(|a| a == NO_OFFLOAD)
+    }
+
+    pub fn set_senses_in_ram(&mut self, on: bool) {
+        self.args.retain(|a| a != NO_OFFLOAD);
+        if on {
+            self.args.push(NO_OFFLOAD.into());
+        }
+    }
+
+    /// Off: it only reads text, and the file's memory is free. The file is remembered for later.
+    pub fn set_senses(&mut self, on: bool) {
+        match self.mmproj_at() {
+            Some(i) if !on => {
+                self.mmproj_off = PathBuf::from(&self.args[i + 1]);
+                self.args.drain(i..i + 2);
+            }
+            None if on && !self.mmproj_off.as_os_str().is_empty() => {
+                let file = std::mem::take(&mut self.mmproj_off);
+                self.args.extend(["--mmproj".to_string(), file.display().to_string()]);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A voice or image server the gateway starts, loads and unloads (Settings › Models › Voice / Image).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Service {
+    /// what apps call it in "model": breeze, drama-3, comfyui
+    pub id: String,
+    /// shown name and a line about it (from the pack)
+    pub label: String,
+    pub description: String,
+    /// voice | image | hearing (speech to text)
+    pub kind: String,
+    /// breeze (Breeze-TTS-2.cpp's breeze-server) | audiocpp (audio.cpp's audiocpp_server) | comfy (ComfyUI)
+    pub backend: String,
+    /// the server program (ComfyUI: its python.exe)
+    pub exe: PathBuf,
+    /// the model file (ComfyUI: its folder with main.py)
+    pub model: PathBuf,
+    pub port: u16,
+    /// anything else for the server, edited in tray-settings.json
+    pub args: Vec<String>,
+    /// estimated memory once loaded, in GB
+    pub vram_gb: f32,
+    pub ram_gb: f32,
+    /// large: loading it unloads everything else first
+    pub large: bool,
+    /// audio.cpp: the expert layers kept in RAM instead of VRAM (0-40)
+    pub cpu_expert_layers: u32,
+    /// audio.cpp: the model's family (parakeet_tdt, nemotron_asr; empty: fish_drama3)
+    pub family: String,
+    /// an app of the user's, reached at its port (see image_apps.rs)
+    pub external: bool,
+    /// external: the file that starts it (.bat, .cmd or .exe), if the user picked one. Then the tray starts it when
+    /// it's needed, and closes what it started. Without one, the user starts and closes it.
+    pub start_file: PathBuf,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self { id: String::new(), label: String::new(), description: String::new(), kind: "voice".into(), backend: String::new(), exe: PathBuf::new(), model: PathBuf::new(), port: 0,
+               args: vec![], vram_gb: 4.0, ram_gb: 1.0, large: false, cpu_expert_layers: 0, family: String::new(), external: false, start_file: PathBuf::new() }
+    }
+}
+
+impl Service {
+    /// Its program and model are where the settings say.
+    pub fn available(&self) -> bool {
+        self.external || (crate::files::is_file(&self.exe) && crate::files::exists(&self.model))
+    }
+
+    /// It runs on the CPU (an audio.cpp model whose pack says it takes no VRAM): the GPU's rules don't apply to it.
+    pub fn on_cpu(&self) -> bool {
+        self.backend == "audiocpp" && self.vram_gb < 0.05
+    }
+
+    /// The app the tray may start itself.
+    pub fn startable(&self) -> bool {
+        self.external && crate::files::is_file(&self.start_file)
+    }
+
+    /// Its server doesn't say whether a model is in memory: the gateway keeps track.
+    pub fn untold(&self) -> bool {
+        matches!(self.backend.as_str(), "comfy" | "openai-image")
+    }
+}
+
+/// The voice and image servers the tray knows from the start (C:\AI and Comfy Desktop's install); each shows up once its files exist.
+pub fn default_services() -> Vec<Service> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    let comfy = local.join(r"Comfy-Desktop\ComfyUI-Installs\ComfyUI");
+    // Comfy Desktop's environment (with PyTorch) is the .venv inside its ComfyUI folder
+    let comfy_py = comfy.join(r"ComfyUI\.venv\Scripts\python.exe");
+    vec![
+        Service {
+            id: "breeze".into(), kind: "voice".into(), backend: "breeze".into(),
+            label: "Breeze".into(), description: "Fast English and Mandarin speech (Breeze-TTS-2.cpp)".into(),
+            exe: PathBuf::from(r"C:\AI\breeze-tts\breeze-server.exe"),
+            model: PathBuf::from(r"C:\AI\breeze-tts\breeze-tts-2-q8_0.gguf"),
+            port: 8092, vram_gb: 4.5, ram_gb: 1.5, ..Default::default()
+        },
+        Service {
+            id: "drama-3".into(), kind: "voice".into(), backend: "audiocpp".into(),
+            label: "Drama 3".into(), description: "Expressive multi-speaker speech (Fish Audio Drama 3, audio.cpp)".into(),
+            exe: PathBuf::from(r"C:\AI\audio.cpp\audiocpp_server.exe"),
+            model: PathBuf::from(r"C:\AI\drama-3\drama-3-backbone-4bit-experts-Q4_K_S.gguf"),
+            port: 8094, vram_gb: 9.0, ram_gb: 13.0, large: true, cpu_expert_layers: 32, ..Default::default()
+        },
+        Service {
+            id: "comfyui".into(), kind: "image".into(), backend: "comfy".into(),
+            label: "ComfyUI".into(), description: "Images from ComfyUI workflows (Comfy Desktop's install)".into(),
+            exe: comfy_py,
+            model: comfy.join("ComfyUI"),
+            port: 8188, vram_gb: 8.0, ram_gb: 6.0, large: true, ..Default::default()
+        },
+    ]
+}
+
+/// A launch preset Strata knows (strata launch --list-presets).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    pub detail: String,
+    /// the context it starts with, in tokens
+    pub ctx: Option<u32>,
+}
+
+pub fn list_presets(strata: &Path) -> Vec<Preset> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c"])
+        .arg(strata)
+        .args(["launch", "--list-presets", "--output", "json"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output();
+    let Ok(out) = out else { return vec![] };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(start) = text.find('{') else { return vec![] };
+    let v: serde_json::Value = serde_json::from_str(&text[start..]).unwrap_or_default();
+    v["presets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    let name = p["name"].as_str()?.to_string();
+                    let family = p["family"].as_str().unwrap_or("");
+                    let model = p["model"].as_str().unwrap_or("");
+                    let ctx = p["context"].as_u64().map(|c| c as u32);
+                    Some(Preset { name, detail: format!("{family} {model}").trim().to_string(), ctx })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| names.iter().map(|n| dir.join(n)).find(|p| p.is_file()))
+}
+
+/// What the panel can show: key, name, can be a bar, the item's own option (shown as a small switch; "" = none).
+pub struct ItemKind {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub can_bar: bool,
+    pub sub: &'static str,
+    pub sub_default: bool,
+}
+
+pub const ITEMS: [ItemKind; 13] = [
+    ItemKind { key: "vram", label: "VRAM", can_bar: true, sub: "Size", sub_default: true },
+    ItemKind { key: "ram", label: "RAM", can_bar: true, sub: "Size", sub_default: true },
+    ItemKind { key: "context", label: "Context", can_bar: true, sub: "Size", sub_default: true },
+    ItemKind { key: "gpu", label: "GPU load", can_bar: true, sub: "", sub_default: false },
+    ItemKind { key: "cache", label: "Expert cache", can_bar: true, sub: "", sub_default: false },
+    ItemKind { key: "shared", label: "GPU shared", can_bar: true, sub: "", sub_default: false },
+    ItemKind { key: "speed", label: "Speed", can_bar: false, sub: "Trend", sub_default: true },
+    ItemKind { key: "perf", label: "Performance", can_bar: true, sub: "tok/s", sub_default: false },
+    ItemKind { key: "temp", label: "GPU temp", can_bar: false, sub: "°F", sub_default: false },
+    ItemKind { key: "hotspot", label: "GPU hotspot", can_bar: false, sub: "°F", sub_default: false },
+    ItemKind { key: "last", label: "Last request", can_bar: false, sub: "Clock", sub_default: false },
+    ItemKind { key: "requests", label: "Requests", can_bar: false, sub: "", sub_default: false },
+    ItemKind { key: "uptime", label: "Uptime", can_bar: false, sub: "", sub_default: false },
+];
+
+pub fn kind(key: &str) -> Option<&'static ItemKind> {
+    ITEMS.iter().find(|k| k.key == key)
+}
+
+/// At most this many numbers, and bars besides the main one.
+pub const MAX_NUMBERS: usize = 6;
+pub const MAX_SMALL_BARS: usize = 3;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct PanelItem {
+    pub key: String,
+    /// shown as a bar (else as a number tile)
+    pub bar: bool,
+    /// the item's own option (ItemKind::sub)
+    pub sub: bool,
+}
+
+impl PanelItem {
+    pub fn new(key: &str, bar: bool) -> Self {
+        PanelItem { key: key.into(), bar, sub: kind(key).map(|k| k.sub_default).unwrap_or(false) }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Settings {
+    pub open_opencode_after_start: bool,
+    pub notifications: bool,
+    /// When the tray starts with Windows, start Qwen's server (how: see load_on_start).
+    pub start_qwen_at_signin: bool,
+    /// Load the model as part of every start. Off (default): Qwen starts unloaded and the first request loads it.
+    pub load_on_start: bool,
+    /// Strata unloads the model after this many minutes without requests (0: never), passed at each start.
+    /// None: not chosen here, so Strata's own setting (idle_unload_s in its launch config) stays as it is.
+    pub idle_unload_min: Option<u32>,
+    /// What the panel shows, in order. With bar_style "main" the first bar is the big one.
+    pub items: Vec<PanelItem>,
+    /// main: one big bar and up to 3 small ones; bars: up to 3 small bars
+    pub bar_style: String,
+    /// how the small bars sit: stack (one per line), row (side by side), pie (rings side by side)
+    pub small_style: String,
+    /// with the panel kept open: a − button shrinks it to a small widget in the same spot
+    pub mini_widget: bool,
+    /// what the widget shows (at most 2): status, vram, ram, context, speed, temp, last, shared
+    pub mini_stats: Vec<String>,
+    /// the widget's shape: row (logo, status and readings in a line), square (stacked), icon (the logo and dot only)
+    pub mini_shape: String,
+    /// how the widget shows readings that have a size (VRAM, RAM, context…): text, bar or pie; the rest stay text
+    pub mini_form: String,
+    /// the widget's logo, like the tray icon: dot (the logo with a status dot), color (the logo takes the status colour), pie
+    pub mini_logo: String,
+    /// with the widget on: clicking away from the panel shrinks it to the widget instead of leaving it open
+    pub mini_on_blur: bool,
+    /// the two buttons at the bottom of the panel (0 to 2): web, restart, chat, opencode, copy, logs;
+    /// the ones not chosen are in the ☰ menu
+    pub buttons: Vec<String>,
+    /// the words for the states, by state (see `status_word`)
+    pub status_words: BTreeMap<String, String>,
+    /// the sets of words there were before: online, loaded, idle
+    pub status_names: String,
+    /// the Strata launch preset the tray starts (None: the one it was built for)
+    pub preset: Option<String>,
+    /// (from 1.0's first build: a plain list of keys; turned into `items` on load)
+    #[serde(skip_serializing)]
+    pub pins: Option<Vec<String>>,
+    pub close_on_blur: bool,
+    pub movable: bool,
+    /// Where the panel was dragged to (physical pixels), when movable.
+    pub panel_pos: Option<(i32, i32)>,
+    /// The folder a file was last picked in: the next file dialog opens there
+    pub pick_dir: PathBuf,
+    /// dot | color | pie
+    pub icon_style: String,
+    /// What the pie icon fills with: vram | ram | context
+    pub pie_metric: String,
+    pub memory_alert: bool,
+    pub memory_alert_pct: u32,
+    pub slowdown_alert: bool,
+    /// The thinking level every app gets when it names none: off | low | high (None: Strata's own, High for Qwen4).
+    /// Max (xhigh) can't be a server-wide default in Strata 0.1.83, so it's per chat only.
+    pub thinking: Option<String>,
+    /// The most tokens a request may think when it sets no cap itself (0: no cap).
+    pub thinking_cap: u32,
+    /// GGUF models run with llama.cpp, listed after Strata's presets
+    pub llama_models: Vec<LlamaModel>,
+    /// the "Model folders" module: folders whose GGUF models are used in place (Jan's, or any)
+    pub model_folders: Vec<PathBuf>,
+    /// model files from those folders that were removed in the tray: a rescan leaves them out
+    pub folder_skip: Vec<PathBuf>,
+    /// where llama-server.exe is
+    pub llama_dir: PathBuf,
+    /// where "Get a model" puts what it downloads, a folder each
+    pub models_dir: PathBuf,
+    /// downloads that were started and aren't finished
+    pub get_unfinished: Vec<crate::get::Plan>,
+    /// names the user gave models (model id -> shown name); the id stays what Strata / llama.cpp know it by
+    pub model_names: BTreeMap<String, String>,
+    /// models left out of the panel's model list (Settings › Models still lists them)
+    pub hidden_models: Vec<String>,
+    /// the model menu: models pinned above the folders, in this order
+    pub pinned_models: Vec<String>,
+    /// the model menu: models moved into another folder (model id -> folder); the rest sit in Strata, llama.cpp,
+    /// or the model folder they came from
+    pub menu_folder_of: BTreeMap<String, String>,
+    /// the model menu's folders in the user's order, empty ones included
+    pub menu_folders: Vec<String>,
+    /// context picked here for a Strata preset: passed as --context at its next start (Strata then keeps it in the preset)
+    pub model_ctx: BTreeMap<String, u32>,
+    /// how fast each model answered with an 8K context (speedtest.rs)
+    pub speed_tests: BTreeMap<String, crate::speedtest::Tested>,
+    /// share the running model's API with your Tailscale devices (tailscale serve) / with the local network (off by default)
+    pub share_tailnet: bool,
+    /// the port Strata serves on, passed as --port at each start (llama.cpp models have their own)
+    pub strata_port: u16,
+    pub share_lan: bool,
+    /// ports the tray asked Tailscale to forward, so it can take them back (Tailscale keeps them across restarts)
+    pub tailnet_served: Vec<u16>,
+    /// Set once the tray has added itself to startup, so turning it off (here or in Task Manager) sticks.
+    pub autostart_registered: bool,
+    /// the first-run page was finished or skipped
+    pub setup_done: bool,
+    /// what the app may look for on its own (see setup.rs); None: a setup from before that page, which finds everything
+    pub look_for: Option<Vec<String>>,
+    /// saved setups per model (see setups.rs)
+    pub setups: BTreeMap<String, Vec<crate::setups::Setup>>,
+    /// how long starting and loading each model took ("loading|model" -> seconds), for the progress bar
+    pub load_secs: BTreeMap<String, f32>,
+    /// the gateway: one 127.0.0.1 port for every model (text, voice, image); 0 turns it off
+    pub gateway_port: u16,
+    /// answer on Ollama's usual port too (None: yes, unless Ollama itself is installed)
+    pub ollama: Option<bool>,
+    /// when apps want different models: a model used in the last this-many seconds isn't swapped out
+    /// for another app's request (that request waits its turn, up to twice this, at least a minute); 0 swaps right away
+    pub hold_secs: u32,
+    /// one app at a time: a model an app is using is never pushed out by another until it's done (see turns.rs)
+    pub one_app: bool,
+    /// apps may see which other apps use the models, and when
+    pub share_usage: bool,
+    /// the image app used when a request doesn't name one ("": the first)
+    pub default_image: String,
+    /// voice and image servers, from the model packs in the extensions folder (not saved here)
+    #[serde(skip)]
+    pub services: Vec<Service>,
+    /// (before packs: the servers were kept in this file; moved into packs on load)
+    #[serde(rename = "services", default, skip_serializing)]
+    pub legacy_services: Option<Vec<Service>>,
+    /// where the model packs are: the extensions folder next to the settings
+    #[serde(skip)]
+    pub packs_dir: PathBuf,
+    /// optional modules: llama, folders, gateway, services, mcp, sharing, hotspot (None: not chosen yet)
+    pub extensions: Option<BTreeMap<String, bool>>,
+    /// per model id (text or service): auto (load on request, unload when idle or for another model) | keep | manual
+    pub policy: BTreeMap<String, String>,
+    /// per model id: minutes without requests before an auto model unloads (0: never); unset: 10
+    pub idle_min: BTreeMap<String, u32>,
+    /// per text model id: the "large" mark (loading it clears everything else); unset: from its size
+    pub large: BTreeMap<String, bool>,
+    /// the ComfyUI workflow /v1/images/generations fills (a file in comfy_workflows, without .json)
+    pub comfy_workflow: String,
+    pub comfy_workflows: PathBuf,
+    /// what the MCP tool gives Claude for a picture: image (the picture itself) | path (only where it's saved)
+    pub mcp_images: String,
+    /// Claude (MCP) may use the local models at all (off by default)
+    pub mcp_enabled: bool,
+    /// the models Claude may use through MCP (ids)
+    pub mcp_models: Vec<String>,
+    /// the voice model apps and Claude get when they name none
+    pub default_voice: String,
+    /// where speech and pictures made through the tray are saved (Speech and Images inside)
+    pub output_dir: PathBuf,
+}
+
+/// Where made speech and pictures go. Installs that already have the older "QuickLoader" folder keep using it.
+fn default_output_dir() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+    let old = home.join("QuickLoader");
+    if old.is_dir() { old } else { home.join("QwkTray") }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            // a fresh install starts with the setup chosen on 2026-12-18
+            open_opencode_after_start: false,
+            notifications: true,
+            start_qwen_at_signin: true,
+            load_on_start: false,
+            idle_unload_min: Some(5),
+            items: vec![
+                PanelItem::new("vram", true),
+                PanelItem::new("ram", true),
+                PanelItem { key: "speed".into(), bar: false, sub: true },
+                PanelItem::new("requests", false),
+                PanelItem::new("temp", false),
+                PanelItem::new("cache", false),
+                PanelItem::new("last", false),
+                PanelItem::new("context", true),
+                PanelItem::new("uptime", false),
+            ],
+            bar_style: "main".into(),
+            small_style: "row".into(),
+            mini_widget: true,
+            mini_stats: vec!["status".into()],
+            mini_shape: "row".into(),
+            mini_form: "text".into(),
+            mini_logo: "dot".into(),
+            mini_on_blur: false,
+            buttons: vec!["web".into(), "restart".into()],
+            status_words: BTreeMap::new(),
+            status_names: "online".into(),
+            preset: None,
+            pins: None,
+            close_on_blur: false,
+            movable: true,
+            panel_pos: None,
+            pick_dir: PathBuf::new(),
+            icon_style: "dot".into(),
+            pie_metric: "vram".into(),
+            memory_alert: true,
+            memory_alert_pct: 90,
+            slowdown_alert: true,
+            autostart_registered: false,
+            setup_done: false,
+            look_for: None,
+            setups: BTreeMap::new(),
+            load_secs: BTreeMap::new(),
+            thinking: None,
+            thinking_cap: 0,
+            llama_models: vec![],
+            model_folders: vec![],
+            folder_skip: vec![],
+            llama_dir: PathBuf::from(r"C:\llama.cpp"),
+            models_dir: PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(r"QwkTray\Models"),
+            get_unfinished: vec![],
+            model_names: BTreeMap::new(),
+            hidden_models: vec![],
+            pinned_models: vec![],
+            menu_folder_of: BTreeMap::new(),
+            menu_folders: vec![],
+            model_ctx: BTreeMap::new(),
+            speed_tests: BTreeMap::new(),
+            share_tailnet: false,
+            strata_port: 8080,
+            share_lan: false,
+            tailnet_served: vec![],
+            gateway_port: 8090,
+            ollama: None,
+            hold_secs: 5,
+            one_app: false,
+            share_usage: true,
+            default_image: String::new(),
+            services: vec![],
+            legacy_services: None,
+            packs_dir: PathBuf::new(),
+            extensions: None,
+            policy: BTreeMap::new(),
+            idle_min: BTreeMap::new(),
+            large: BTreeMap::new(),
+            comfy_workflow: "default".into(),
+            comfy_workflows: PathBuf::from(r"C:\AI\comfy-workflows"),
+            mcp_images: "image".into(),
+            mcp_enabled: false,
+            mcp_models: vec!["breeze".into(), "drama-3".into(), "comfyui".into()],
+            default_voice: "breeze".into(),
+            output_dir: default_output_dir(),
+        }
+    }
+}
+
+impl Settings {
+    /// An optional module is on (Settings › Extensions).
+    pub fn ext(&self, key: &str) -> bool {
+        self.extensions.as_ref().and_then(|m| m.get(key)).copied().unwrap_or(false)
+    }
+
+    /// Should the gateway answer on Ollama's port? Not by itself where Ollama is installed: the port is its own there.
+    pub fn as_ollama(&self) -> bool {
+        self.ollama.unwrap_or_else(|| {
+            let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+            !crate::files::is_file(&local.join(r"Programs\Ollama\ollama.exe"))
+        })
+    }
+
+    /// The llama.cpp models in use: none with the llama.cpp module off, and those from model folders only with
+    /// that module on too.
+    pub fn llama_shown(&self) -> impl Iterator<Item = &LlamaModel> {
+        let llama = self.ext("llama");
+        let folders = self.ext("folders");
+        self.llama_models.iter().filter(move |m| llama && (m.source.is_empty() || folders))
+    }
+
+    pub fn set_ext(&mut self, key: &str, on: bool) {
+        self.extensions.get_or_insert_with(BTreeMap::new).insert(key.to_string(), on);
+    }
+
+    /// Whether an item or widget reading is shown: the GPU hotspot one needs its module on.
+    pub fn shows(&self, key: &str) -> bool {
+        key != "hotspot" || self.ext("hotspot")
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let existed = path.is_file();
+        let mut s: Settings = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if !existed {
+            s.look_for = Some(vec![]); // nothing until the first-run page is told what
+        } else if s.look_for.is_none() {
+            s.setup_done = true; // set up before that page existed
+        }
+        s.packs_dir = path.parent().map(|d| d.join("extensions")).unwrap_or_else(|| PathBuf::from("extensions"));
+        // the modules: a setup from before they existed keeps everything it used; a fresh one starts with only the core
+        if s.extensions.is_none() {
+            let on = existed;
+            let mut m = BTreeMap::new();
+            m.insert("llama".to_string(), on && !s.llama_models.is_empty());
+            for k in ["gateway", "services", "mcp", "sharing"] {
+                m.insert(k.to_string(), on);
+            }
+            // new module: always starts off, even for a setup from before modules
+            m.insert("hotspot".to_string(), false);
+            s.extensions = Some(m);
+        }
+        // servers kept in this file before packs: each becomes a pack (once)
+        if let Some(old) = s.legacy_services.take() {
+            if !s.packs_dir.exists() {
+                for mut v in old {
+                    let d = default_services().into_iter().find(|d| d.id == v.id);
+                    if let Some(d) = d {
+                        if v.label.is_empty() {
+                            v.label = d.label.clone();
+                            v.description = d.description.clone();
+                        }
+                        if v.backend == "comfy" && v.exe.ends_with(r"standalone-env\python.exe") && d.exe.is_file() {
+                            v.exe = d.exe; // an earlier build pointed ComfyUI at a Python without PyTorch
+                        }
+                    }
+                    let _ = crate::packs::save(&s.packs_dir, &v);
+                }
+            }
+        }
+        s.services = crate::packs::load(&s.packs_dir).into_iter().filter_map(|p| p.service).collect();
+        let migrated = s.pins.is_some();
+        if let Some(pins) = s.pins.take() {
+            s.items = pins.iter().filter_map(|k| kind(k)).map(|k| PanelItem::new(k.key, matches!(k.key, "vram" | "ram" | "context"))).collect();
+            // new since that version
+            if s.items.iter().filter(|i| !i.bar).count() < MAX_NUMBERS {
+                s.items.push(PanelItem::new("last", false));
+            }
+        }
+        s.items.retain(|i| kind(&i.key).is_some());
+        s.fit_caps();
+        if migrated {
+            s.save(path);
+        }
+        s
+    }
+
+    pub fn bar_cap(&self) -> usize {
+        MAX_SMALL_BARS + (self.bar_style == "main") as usize
+    }
+
+    /// Keep within the caps: extra bars become numbers, extra numbers are dropped.
+    /// Readings whose module is off stay in the settings, hidden, and don't take a slot.
+    pub fn fit_caps(&mut self) {
+        let cap = self.bar_cap();
+        let hotspot = self.ext("hotspot");
+        let shows = |k: &str| k != "hotspot" || hotspot;
+        let mut bars = 0;
+        for i in self.items.iter_mut() {
+            if !shows(&i.key) {
+                continue;
+            }
+            if i.bar && !kind(&i.key).map(|k| k.can_bar).unwrap_or(false) {
+                i.bar = false;
+            }
+            if i.bar {
+                bars += 1;
+                if bars > cap {
+                    i.bar = false;
+                }
+            }
+        }
+        let mut numbers = 0;
+        self.items.retain(|i| {
+            if !shows(&i.key) {
+                return true;
+            }
+            if i.bar {
+                return true;
+            }
+            numbers += 1;
+            numbers <= MAX_NUMBERS
+        });
+        // two readings in the mini widget besides status; readings whose module is off don't count
+        let mut stats = 0;
+        self.mini_stats.retain(|k| {
+            if !shows(k) {
+                return true;
+            }
+            stats += 1;
+            stats <= 2
+        });
+    }
+    pub fn save(&self, path: &Path) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+}
+
+// ---- start with Windows: HKCU\...\Run, which Task Manager's Startup apps lists and toggles ------
+
+fn open_key(path: &str, write: bool) -> Option<HKEY> {
+    let mut key: HKEY = std::ptr::null_mut();
+    let access = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
+    let rc = unsafe {
+        if write {
+            RegCreateKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, std::ptr::null(), 0, access,
+                            std::ptr::null(), &mut key, std::ptr::null_mut())
+        } else {
+            RegOpenKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, access, &mut key)
+        }
+    };
+    (rc == ERROR_SUCCESS).then_some(key)
+}
+
+fn read_value(path: &str, name: &str) -> Option<Vec<u8>> {
+    let key = open_key(path, false)?;
+    let mut len: u32 = 0;
+    let name = wide(name);
+    unsafe {
+        let mut out = None;
+        if RegQueryValueExW(key, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), &mut len) == ERROR_SUCCESS {
+            let mut buf = vec![0u8; len as usize];
+            if RegQueryValueExW(key, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), buf.as_mut_ptr(), &mut len) == ERROR_SUCCESS {
+                buf.truncate(len as usize);
+                out = Some(buf);
+            }
+        }
+        RegCloseKey(key);
+        out
+    }
+}
+
+fn delete_value(path: &str, name: &str) {
+    if let Some(key) = open_key(path, true) {
+        unsafe {
+            windows_sys::Win32::System::Registry::RegDeleteValueW(key, wide(name).as_ptr());
+            RegCloseKey(key);
+        }
+    }
+}
+
+fn write_value(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) {
+    if let Some(key) = open_key(path, true) {
+        unsafe {
+            RegSetValueExW(key, wide(name).as_ptr(), 0, kind, data.as_ptr(), data.len() as u32);
+            RegCloseKey(key);
+        }
+    }
+}
+
+/// On when the Run entry exists and Task Manager hasn't marked it disabled (odd first byte in StartupApproved).
+pub fn autostart_enabled() -> bool {
+    if read_value(RUN_KEY, RUN_VALUE).is_none() {
+        return false;
+    }
+    match read_value(APPROVED_KEY, RUN_VALUE) {
+        Some(v) if !v.is_empty() => v[0] & 1 == 0,
+        _ => true,
+    }
+}
+
+/// Same effect as Task Manager's Enable/Disable: the entry stays listed there either way.
+pub fn set_autostart(exe: &Path, on: bool) {
+    let cmd = format!("\"{}\" --autostart", exe.display());
+    let data: Vec<u8> = wide(&cmd).iter().flat_map(|c| c.to_le_bytes()).collect();
+    write_value(RUN_KEY, RUN_VALUE, REG_SZ, &data);
+    let mut approved = [0u8; 12];
+    approved[0] = if on { 2 } else { 3 };
+    if !on {
+        let ft = crate::win::now_filetime();
+        approved[4..12].copy_from_slice(&ft.to_le_bytes());
+    }
+    write_value(APPROVED_KEY, RUN_VALUE, REG_BINARY, &approved);
+}
+
+/// Keep the Run entry pointing at this exe if it was moved (without changing on/off).
+pub fn refresh_autostart_path(exe: &Path) {
+    // the entry from before the app was renamed: same choice, new name
+    if read_value(RUN_KEY, OLD_RUN_VALUE).is_some() {
+        let on = !matches!(read_value(APPROVED_KEY, OLD_RUN_VALUE), Some(v) if v.first().is_some_and(|b| b & 1 == 1));
+        if read_value(RUN_KEY, RUN_VALUE).is_none() {
+            set_autostart(exe, on);
+        }
+        delete_value(RUN_KEY, OLD_RUN_VALUE);
+        delete_value(APPROVED_KEY, OLD_RUN_VALUE);
+    }
+    if let Some(v) = read_value(RUN_KEY, RUN_VALUE) {
+        let current = String::from_utf16_lossy(&v.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect::<Vec<_>>());
+        // only when the program it starts is gone (this one was moved): another copy that's still there keeps its entry
+        let named = current.trim_start_matches('"').split('"').next().unwrap_or("").trim().to_string();
+        if !current.contains(&exe.display().to_string()) && !Path::new(&named).is_file() {
+            let on = autostart_enabled();
+            set_autostart(exe, on);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_state_has_its_own_word() {
+        let mut s = Settings::default();
+        assert_eq!(["ready", "unloaded", "loading", "working", "down"].map(|k| s.status_word(k)), ["Online", "Standby", "Loading", "Working", "Offline"]);
+        // the set picked before the states had their own choices still counts
+        s.status_names = "loaded".into();
+        assert_eq!((s.status_word("ready"), s.status_word("down")), ("Loaded".into(), "Stopped".into()));
+        s.status_words.insert("down".into(), "Idle".into());
+        assert_eq!((s.status_word("down"), s.status_word("unloaded")), ("Idle".into(), "Unloaded".into()));
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.status_word("down"), "Idle");
+    }
+}
