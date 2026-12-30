@@ -1,4 +1,4 @@
-//! "Get a model": a short list of models that suit this PC, any GGUF from a Hugging Face link, llama.cpp itself, and
+//! The Installs page's part without a window: a short list of models that suit this PC, any GGUF from a Hugging Face link, llama.cpp itself, and
 //! Strata's own setup for bigger ones. Nothing here goes online until the user clicks. Every file from Hugging Face and
 //! llama.cpp's releases is checked against its published SHA-256 (net.rs); Strata's installer checks its own.
 

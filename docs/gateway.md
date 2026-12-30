@@ -1,15 +1,16 @@
 # QwkTray's gateway, for app developers
 
 One address on this PC for every model: `http://127.0.0.1:8090`. Name a model and the tray loads it, unloading others when
-the GPU is full. Turn it on in Settings › Extensions. Nothing here is logged except time, path, model, app name and result.
+the GPU is full. It can be turned off in Settings › Extensions. Nothing here is logged except time, path, model, app name and result.
 
 ## Models
 | Call | What |
 |---|---|
-| `GET /v1/models` | Text models. `?all=1` adds voice, image and speech-to-text models (`kind`: `voice`, `image`, `hearing`), each with `loaded`, `busy`, `vram_gb`, `ram_gb`, `last_app`, `last_used_s` |
-| `GET /x/info?model=<id>` | What a model can do, without loading it: `ctx`, `vision` (reads pictures), `audio` (hears sound; `null` when it can't be told), `thinking`, `sampling` |
-| `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages` | Text |
+| `GET /v1/models` | Text models. `?all=1` adds voice, image and speech-to-text models (`kind`: `voice`, `image`, `hearing`), each with `loaded`, `busy`, `vram_gb`, `ram_gb`, `last_app`, `last_used_s`. With multi-device sharing on, models only the paired PC has are listed too, with `on` (its name) and `available` (false: it isn't free now, and a request gets a 503 that says why) |
 | `GET /v1/models/<id>` | One of them |
+| `GET /x/busy?model=<id>` | Whether it's in use now: `busy`, `inflight` (requests running), `last_app`, `last_used_s` |
+| `GET /x/info?model=<id>` | What a model can do, without loading it: `ctx` and its limits ([below](#the-context-size)), `vision` (reads pictures), `audio` (hears sound; `null` when it can't be told), `thinking`, `sampling` |
+| `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/messages` | Text |
 | `POST /v1/audio/speech` | Speech. JSON, or a form as the voice model takes it; name the model with `?model=breeze` then |
 | `POST /v1/audio/transcriptions` | Speech to text. A form with `file`; `model` is one of kind `hearing` |
 | `GET /v1/audio/voices` | Saved voices, each with its `model`. `?model=breeze` for one. Loads nothing |
@@ -53,6 +54,32 @@ The user can turn off "Let apps see who else uses the models". Then `last_app` a
 
 A model set to Manual in the tray can't be loaded by apps, `/x/load` included.
 
+## The context size
+Sizes are in tokens: 64K is 65536. Load a chat model with the context you want, or change it while it's loaded:
+```
+POST /x/load {"model": "…", "ctx": 65536}   →   {"model": "…", "loaded": true, "ctx": 65536}
+```
+**When to do it is up to your app**: the tray never makes a context bigger or smaller by itself. A good time to offer it is when a
+chat fills most of its context.
+
+- **It starts the model again** when the size is another one: from about 5 seconds for a small model to a minute for a big one. The next
+  answer also takes longer, as the model reads the whole chat again. Asking for the size it has does nothing.
+- **No answer is cut off.** Yours finish first, and if another app uses the model you wait for your turn (`"wait": false`: `409` instead).
+- **It lasts until the model is unloaded**, for every app that uses it. The user's own setting isn't changed, and is used again after that.
+  So send `ctx` again when you load it later.
+- `GET /x/info?model=<id>` → `ctx` (what it runs with now, or would), `set_ctx` (the user's setting), `max_ctx` (what the model was made for),
+  `fits_ctx` (the most that fits on the card by estimate; `null`: it can't be told, as with Strata's models) and `ctx_can_change`.
+- `GET /x/plan?model=<id>&ctx=65536` → what it would take and who's in the way, without doing it. The model itself is in
+  `would_unload` when it has to start again.
+
+| Answer | Why |
+|---|---|
+| `400` | Not a whole number, under 1024, over `max_ctx`, or not a chat model |
+| `403` | The user turned off "Apps can change a model's context" |
+| `409` | It wouldn't fit on the card (`fits_ctx` says what would), or it isn't your turn and you didn't want to wait |
+
+A model on the other PC (`on`) keeps the context it has there.
+
 ## Pictures: progress and stopping
 Pick an id and send it as `X-Job: <id>` (or `"job"` in the body) with `/v1/images/generations`. From another connection, with
 the same app name:
@@ -60,6 +87,7 @@ the same app name:
 - `GET /x/jobs/<id>/preview` → the newest preview as `image/jpeg` or `image/png`, or `204` when there is none (ComfyUI only).
   `previews` counts them, so you can skip one you have. They're kept in memory only, and gone once the job is over.
 - `DELETE /x/jobs/<id>` stops it
+- `GET /x/jobs` lists yours: `{"jobs": [...]}`
 
 Closing the request stops the picture too. Without an id you get one back as `job` in the result.
 
@@ -69,13 +97,23 @@ Pictures come from ComfyUI, SwarmUI or an OpenAI-compatible app, whichever the u
 lists them. The tray may have to start the image app first, which can take a minute (its very first start longer): keep your timeout long.
 Only ComfyUI reports steps; for the others a job goes from `drawing` straight to `done`.
 
+## An image app's own page
+For a program that shows ComfyUI's or SwarmUI's own page:
+- `GET /x/apps` → `{"apps": [{"id": "comfyui", "name": "ComfyUI", "backend": "comfy", "port": 8188, "running": false}]}`
+- `POST /x/apps/<id>/open` starts the app if it isn't running and returns when it answers (up to 5 minutes). The tray then doesn't
+  close it for 15 minutes; call it again while the page is open. It loads no model.
+- Before something is drawn there, take a turn on the graphics card: `POST /x/lease {"model": "<id>"}` waits for it and returns
+  `{"lease": "…", "expires_in": 120}`. `POST /x/lease/<lease>` every minute keeps it, `DELETE /x/lease/<lease>` gives it back.
+- `GET /x/pages` → the pages the user's add-ons have ([addons.md](addons.md)): `{"pages": [{"id", "name", "running", "local", "url"}]}`.
+  `url` is the address for the user's other devices, or `null`.
+
 ## Lighter pictures beside a chat model
 A ComfyUI workflow can say what it takes, with a `_tray` entry at the top level of its file:
 ```json
 { "_tray": { "label": "Quick", "vram_gb": 4, "ram_gb": 3, "large": false }, "1": { "class_type": "…" } }
 ```
 It's then listed as its own model, `comfyui:quick`, and runs beside a chat model when both fit. Ask for it with
-`"model": "comfyui:quick"`. Workflows without the entry keep the image server's own estimate.
+`"model": "comfyui:quick"`. `"workflow": "<file name without .json>"` in the request picks any workflow by its name. Workflows without the entry keep the image server's own estimate.
 
 ## Changing pictures
 Add `"images"` to `/v1/images/generations`: 1 to 4 PNG, JPEG or WebP pictures, each as base64 or a `data:` address, with the
@@ -105,7 +143,8 @@ While the user tests a model's speed, requests wait (about a minute). Nothing to
 ## Ollama's API
 Also there, under `/api/`, on the gateway's port and (a setting) on Ollama's own, 11434: `chat`, `generate`, `embed`,
 `embeddings`, `tags`, `ps`, `show`, `version`. Models are listed as `name:latest`. Different from Ollama:
-- A model runs with the context it has in the tray; `num_ctx` is ignored, and `show` tells the real one.
+- `num_ctx` is the least a model gets: a bigger one than it has starts it again with that ([The context size](#the-context-size)), up to what fits. A smaller one
+  changes nothing, as many apps send 2048 without meaning it. `show` tells the real one.
 - `keep_alive` only counts with an empty request (`0` unloads, anything else loads). The tray decides the rest.
 - An unknown model name gets the model in use, except in `show` and `pull` (404). Nothing can be pulled, created or deleted.
 - `suffix` (filling in the middle) gets a 400.
@@ -113,6 +152,10 @@ Also there, under `/api/`, on the gateway's port and (a setting) on Ollama's own
 ## Small print
 - It listens on `127.0.0.1` and `::1`, HTTP/1.1, one request per connection. Any API key is accepted.
 - `/v1` left out of the address, or in it twice, is put right.
+
+## These docs
+`GET /docs` lists the pages about QwkTray, `/docs/<file>` is one of them (`/docs/gateway.md` is this one) and `/docs/all.md` all in one.
+They're Markdown, sent as plain text, and describe the version that's running.
 
 ## Checking it's there
 `GET /health` → `{"status": "ok", "gateway": "qwen-tray", "name": "QwkTray"}`. Check `gateway`: it stays the same for apps written

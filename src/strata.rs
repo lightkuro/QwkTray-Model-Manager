@@ -54,6 +54,12 @@ pub fn health(port: u16) -> Server {
     }
 }
 
+/// The names of the models a running server has.
+pub fn models(port: u16) -> Vec<String> {
+    let said = request(port, "GET", "/v1/models", None, Duration::from_secs(3)).map(|(_, v)| v).unwrap_or_default();
+    said["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()
+}
+
 /// One finished request, as Strata's monitor records it.
 #[derive(Clone, Default, Debug)]
 pub struct Req {

@@ -1,7 +1,7 @@
 //! `QwkTray.exe --mcp`: an MCP server over stdin/stdout, so Claude Desktop (or Claude Code) can make speech and
 //! images with the local models. It's a thin client of the gateway on 127.0.0.1 and starts the tray if it isn't running.
 //!
-//! Off unless Settings › General › Claude allows it, and then only the models picked there are offered.
+//! Off unless Settings › Claude allows it, and then only the models picked there are offered.
 //! Speech and pictures are saved in the output folder (Speech, Images). Claude gets the path (and, unless Settings say
 //! "paths only", the picture itself, which then becomes part of that Claude conversation).
 
@@ -184,7 +184,7 @@ fn tools() -> Value {
         },
         {
             "name": "ask_local_model",
-            "description": "Ask a local text model on this PC (private: nothing leaves the PC). Switching to another text model, or to a large one, can take a while.",
+            "description": "Ask a local text model on this PC. It runs here, but its answer becomes part of this chat. Switching to another text model, or to a large one, can take a while.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -214,7 +214,7 @@ fn gateway() -> Result<u16, String> {
     let paths = Paths::discover();
     let port = Settings::load(&paths.settings).gateway_port;
     if port == 0 {
-        return Err("The gateway is off (Settings › General in QwkTray).".into());
+        return Err("The gateway is off (Settings › Extensions in QwkTray).".into());
     }
     let up = || fetch(port, "GET", "/health", None, Duration::from_secs(3)).map(|r| r.0 == 200).unwrap_or(false);
     if up() {
@@ -258,7 +258,7 @@ fn stamp() -> String {
 
 fn call(name: &str, args: &Value, a: &Access) -> Result<Value, String> {
     if !a.on {
-        return Err("Claude's access to the local models is off (QwkTray › Settings › General › Claude).".into());
+        return Err("Claude's access to the local models is off (QwkTray › Settings › Claude).".into());
     }
     match name {
         "list_models" => {

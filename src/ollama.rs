@@ -2,7 +2,7 @@
 //! answer back again. Its usual port (11434) can answer too, so such apps need no setting at all.
 //!
 //! What Ollama does and this doesn't: downloading, creating and deleting models (the tray's own business), filling in the
-//! middle (`suffix`), and `num_ctx` (a model runs with the context it has in the tray).
+//! middle (`suffix`), and a smaller context: `num_ctx` is the least a model gets, never less than the tray has it at.
 
 use super::*;
 
@@ -22,11 +22,11 @@ pub(super) fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str
     let none = String::new();
     Some(match (req.method.as_str(), call) {
         ("GET", "version") => (respond(c, 200, &json!({ "version": VERSION })), none),
-        ("GET", "tags") => (respond(c, 200, &json!({ "models": models(hub, false) })), none),
-        ("GET", "ps") => (respond(c, 200, &json!({ "models": models(hub, true) })), none),
-        ("POST", "show") => show(hub, c, &req.json()),
-        ("POST", "chat") => talk(hub, c, &req.json(), ask, false),
-        ("POST", "generate") => talk(hub, c, &req.json(), ask, true),
+        ("GET", "tags") => (respond(c, 200, &json!({ "models": if hub.sends_all(ask) { models_there(hub, false) } else { models(hub, false) } })), none),
+        ("GET", "ps") => (respond(c, 200, &json!({ "models": if hub.sends_all(ask) { models_there(hub, true) } else { models(hub, true) } })), none),
+        ("POST", "show") => show(hub, c, &req.json(), hub.sends_all(ask)),
+        ("POST", "chat") => talk(hub, c, req, ask, false),
+        ("POST", "generate") => talk(hub, c, req, ask, true),
         ("POST", "embed") => embed(hub, c, &req.json(), ask, false),
         ("POST", "embeddings") => embed(hub, c, &req.json(), ask, true),
         // it's here already, or it can't be
@@ -34,6 +34,10 @@ pub(super) fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str
             let name = name_of(&req.json());
             match hub.named_text(&name) {
                 Some(id) => (respond(c, 200, &json!({ "status": "success" })), id),
+                None if hub.sends_all(ask) => match partner::info_there(hub, &name, false) {
+                    Ok(v) => (respond(c, 200, &json!({ "status": "success" })), v["id"].as_str().unwrap_or("").into()),
+                    Err((code, e)) => (fail(c, code, &e), none),
+                },
                 None => (fail(c, 404, &format!("{name} isn't on this PC: add models in QwkTray")), none),
             }
         }
@@ -52,10 +56,12 @@ fn name_of(b: &Value) -> String {
 
 // ---- which models ---------------------------------------------------------------------------------------------
 
-/// A model's name as Ollama's apps expect one: "name:tag", so without the "llama:" the tray puts first.
+/// A model's name as Ollama's apps expect one: "name:tag", so without the "llama:" or "basalt:" the tray puts first.
 fn shown(all: &[TextModel], id: &str) -> String {
-    let short = id.strip_prefix(crate::config::LLAMA_PREFIX).unwrap_or(id);
-    let twice = short != id && all.iter().any(|m| m.id.eq_ignore_ascii_case(short));
+    let short = plain(id);
+    // another model goes by that too: a Strata preset, or one that's before it in the list
+    let first = all.iter().find(|m| plain(&m.id).eq_ignore_ascii_case(short)).is_none_or(|m| m.id == id);
+    let twice = short != id && (!first || all.iter().any(|m| m.id.eq_ignore_ascii_case(short)));
     format!("{}:latest", if twice { id } else { short })
 }
 
@@ -66,7 +72,7 @@ fn file_of(hub: &Hub, id: &str) -> Option<PathBuf> {
 }
 
 fn details(hub: &Hub, id: &str, file: Option<&Path>) -> Value {
-    let arch = file.and_then(|f| hub.gguf_meta(f)).map(|m| m.arch).filter(|a| !a.is_empty()).unwrap_or("strata".into());
+    let arch = file.and_then(|f| hub.gguf_meta(f)).map(|m| m.arch).filter(|a| !a.is_empty()).unwrap_or(Engine::of(id).key().into());
     let name = file.and_then(|f| f.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or(id.into());
     json!({ "parent_model": "", "format": "gguf", "family": arch, "families": [arch], "parameter_size": told(&name, id, size_in), "quantization_level": told(&name, id, quant_in) })
 }
@@ -139,11 +145,41 @@ fn models(hub: &Hub, loaded: bool) -> Vec<Value> {
         .collect()
 }
 
-fn show(hub: &Arc<Hub>, c: &mut TcpStream, b: &Value) -> (u16, String) {
+/// The other PC's models, on a client.
+fn models_there(hub: &Hub, loaded: bool) -> Vec<Value> {
+    let gb = |g: f64| (g * (1u64 << 30) as f64) as u64;
+    let now = std::time::SystemTime::now();
+    partner::texts_there(hub)
+        .into_iter()
+        .filter(|m| !loaded || m.1)
+        .map(|(id, _, vram, ram, ctx)| {
+            let name = format!("{id}:latest");
+            let mut v = json!({ "name": name, "model": name, "size": gb(vram + ram), "digest": digest(&id), "details": details(hub, &id, None) });
+            if loaded {
+                v["size_vram"] = json!(gb(vram));
+                v["context_length"] = json!(ctx);
+                v["expires_at"] = json!(stamp(now + Duration::from_secs(300)));
+            } else {
+                v["modified_at"] = json!(stamp(std::time::UNIX_EPOCH));
+            }
+            v
+        })
+        .collect()
+}
+
+fn show(hub: &Arc<Hub>, c: &mut TcpStream, b: &Value, there: bool) -> (u16, String) {
     let name = name_of(b);
-    let Some(id) = hub.named_text(&name) else { return (fail(c, 404, &format!("model '{name}' not found")), String::new()) };
-    let info = hub.info(&id).unwrap_or(Value::Null);
-    let file = file_of(hub, &id);
+    let (id, info) = if there {
+        match partner::info_there(hub, name.strip_suffix(":latest").unwrap_or(&name), false) {
+            Ok(v) => (v["id"].as_str().unwrap_or(&name).to_string(), v),
+            Err((code, e)) => return (fail(c, code, &e), name),
+        }
+    } else {
+        let Some(id) = hub.named_text(&name) else { return (fail(c, 404, &format!("model '{name}' not found")), String::new()) };
+        let info = hub.info(&id).unwrap_or(Value::Null);
+        (id, info)
+    };
+    let file = if there { None } else { file_of(hub, &id) };
     let meta = file.as_deref().and_then(|f| hub.gguf_meta(f));
     let mut can = vec!["completion"];
     // Strata's presets take tools; a llama.cpp model does when its chat template speaks of them
@@ -189,21 +225,32 @@ fn is_zero(v: &Value) -> bool {
     v.as_f64() == Some(0.0) || v.as_str().is_some_and(|s| s.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse::<f64>() == Ok(0.0))
 }
 
-fn talk(hub: &Arc<Hub>, c: &mut TcpStream, b: &Value, ask: &Ask, generate: bool) -> (u16, String) {
+fn talk(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, ask: &Ask, generate: bool) -> (u16, String) {
+    let b = &req.json();
     if !b.is_object() {
         return (fail(c, 400, "the request isn't JSON"), String::new());
     }
     let name = name_of(b);
-    let id = hub.resolve_text(Some(&name));
+    // on a client, everything is about the other PC's model
+    let far = if hub.sends_all(ask) {
+        match partner::info_there(hub, &name, true) {
+            Ok(v) => Some(v),
+            Err((code, e)) => return (fail(c, code, &e), name),
+        }
+    } else {
+        None
+    };
+    let id = match &far { Some(v) => v["id"].as_str().unwrap_or(&name).to_string(), None => hub.resolve_text(Some(&name)) };
     if id.is_empty() {
         return (fail(c, 404, &format!("model '{name}' not found")), id);
     }
+    let ask = &Ask { ctx: if far.is_some() { None } else { hub.ctx_at_least(&id, b["options"]["num_ctx"].as_u64()) }, at_least: true, ..ask.clone() };
     let blank = |v: &Value| v.as_str().is_none_or(|s| s.is_empty());
     let empty = if generate { blank(&b["prompt"]) && b["images"].as_array().is_none_or(|a| a.is_empty()) } else { b["messages"].as_array().is_none_or(|a| a.is_empty()) };
     if empty {
         // "load it" or "unload it"
         let off = is_zero(&b["keep_alive"]);
-        let r = if off { hub.unload(&id) } else { hub.acquire(&id, &Ask { full: true, ..ask.clone() }, &|| !client_gone(c)).map(drop) };
+        let r = if far.is_some() { Ok(()) } else if off { hub.unload(&id) } else { hub.acquire(&id, &Ask { full: true, ..ask.clone() }, &|| !client_gone(c)).map(drop) };
         return match r {
             Ok(()) => {
                 let mut v = Shape::new(&name, generate).piece("", "");
@@ -217,13 +264,34 @@ fn talk(hub: &Arc<Hub>, c: &mut TcpStream, b: &Value, ask: &Ask, generate: bool)
     if !blank(&b["suffix"]) {
         return (fail(c, 400, &format!("{name} does not support insert")), id);
     }
-    let think = match hub.info(&id).unwrap_or(Value::Null)["thinking"].as_str() {
+    let think = match far.clone().or_else(|| hub.info(&id)).unwrap_or(Value::Null)["thinking"].as_str() {
         Some("strata-effort") => Think::Effort,
         Some("template-flag") => Think::Flag,
         _ => Think::No,
     };
-    let body = to_openai(b, generate, think);
+    let mut body = to_openai(b, generate, think);
     let t0 = Instant::now();
+    let path = if generate && b["raw"] == true { "/v1/completions" } else { "/v1/chat/completions" };
+    let alive = || !client_gone(c);
+    let other = if far.is_some() {
+        match partner::sent(hub, &id, path, ask, &alive) {
+            Ok(x) => Some(x),
+            Err((499, _)) => return (499, id),
+            Err((code, e)) => return (fail(c, code, &e), id),
+        }
+    } else {
+        partner::connection(hub, req, path, &id, ask, &alive)
+    };
+    if let Some((s, there, pc, _away)) = other {
+        body["model"] = json!(there);
+        let mut shape = Shape::new(&name, generate);
+        shape.load = t0.elapsed();
+        shape.hush = b["think"] == false;
+        return (relay_over(c, s, 0, path, &body, b["stream"] != false, shape), format!("{id} on {pc}"));
+    }
+    if Engine::of(&id) == Engine::Basalt {
+        body["model"] = json!(plain(&id)); // it answers to that name only
+    }
     let guard = match hub.acquire(&id, ask, &|| !client_gone(c)) {
         Ok(g) => g,
         Err(e) => return (fail(c, 503, &e), id),
@@ -234,7 +302,6 @@ fn talk(hub: &Arc<Hub>, c: &mut TcpStream, b: &Value, ask: &Ask, generate: bool)
     let mut shape = Shape::new(&name, generate);
     shape.load = t0.elapsed();
     shape.hush = b["think"] == false;
-    let path = if generate && b["raw"] == true { "/v1/completions" } else { "/v1/chat/completions" };
     let st = relay(c, hub.port_of(&id).unwrap_or(0), path, &body, b["stream"] != false, shape);
     drop(guard);
     (st, id)
@@ -482,10 +549,14 @@ impl<R: BufRead> Read for Body<R> {
 }
 
 /// Send the request on and write the answer back the way Ollama does: a JSON object a line, or one in all.
-fn relay(c: &mut TcpStream, port: u16, path: &str, body: &Value, stream: bool, mut shape: Shape) -> u16 {
-    let Ok(mut s) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)) else {
+fn relay(c: &mut TcpStream, port: u16, path: &str, body: &Value, stream: bool, shape: Shape) -> u16 {
+    let Ok(s) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)) else {
         return fail(c, 502, "the model's server didn't answer");
     };
+    relay_over(c, s, port, path, body, stream, shape)
+}
+
+fn relay_over(c: &mut TcpStream, mut s: TcpStream, port: u16, path: &str, body: &Value, stream: bool, mut shape: Shape) -> u16 {
     let _ = s.set_nodelay(true);
     let _ = c.set_nodelay(true);
     let text = body.to_string();
@@ -568,21 +639,30 @@ fn why(v: &Value) -> Option<String> {
 
 fn embed(hub: &Arc<Hub>, c: &mut TcpStream, b: &Value, ask: &Ask, old: bool) -> (u16, String) {
     let (name, t0) = (name_of(b), Instant::now());
-    let id = hub.resolve_text(Some(&name));
+    let id = if hub.sends_all(ask) { name.clone() } else { hub.resolve_text(Some(&name)) };
     let input = if old { &b["prompt"] } else { &b["input"] };
     if id.is_empty() || input.is_null() {
         return (fail(c, 400, if id.is_empty() { "no text model is set up" } else { "there's no input" }), id);
     }
-    let guard = match hub.acquire(&id, ask, &|| !client_gone(c)) {
-        Ok(g) => g,
-        Err(e) => return (fail(c, 503, &e), id),
+    let mut load = t0.elapsed();
+    let (code, v, id) = if hub.sends_all(ask) {
+        match partner::embeddings(hub, &name, input, ask, &|| !client_gone(c)) {
+            Ok(x) => x,
+            Err((499, _)) => return (499, id),
+            Err((code, e)) => return (fail(c, code, &e), id),
+        }
+    } else {
+        let guard = match hub.acquire(&id, ask, &|| !client_gone(c)) {
+            Ok(g) => g,
+            Err(e) => return (fail(c, 503, &e), id),
+        };
+        load = t0.elapsed();
+        let body = json!({ "model": id, "input": input }).to_string();
+        let r = fetch(hub.port_of(&id).unwrap_or(0), "POST", "/v1/embeddings", Some(body.as_bytes()), Duration::from_secs(300));
+        drop(guard);
+        let Some((code, out)) = r else { return (fail(c, 502, "the model's server didn't answer"), id) };
+        (code, serde_json::from_slice(&out).unwrap_or(Value::Null), id)
     };
-    let load = t0.elapsed();
-    let body = json!({ "model": id, "input": input }).to_string();
-    let r = fetch(hub.port_of(&id).unwrap_or(0), "POST", "/v1/embeddings", Some(body.as_bytes()), Duration::from_secs(300));
-    drop(guard);
-    let Some((code, out)) = r else { return (fail(c, 502, "the model's server didn't answer"), id) };
-    let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
     let lists: Vec<Value> = v["data"].as_array().into_iter().flatten().map(|d| d["embedding"].clone()).filter(Value::is_array).collect();
     if code != 200 || lists.is_empty() {
         return (fail(c, if code == 200 { 502 } else { code }, &if matches!(code, 404 | 501) { None } else { why(&v) }.unwrap_or(format!("{name} can't make embeddings"))), id);
@@ -796,7 +876,7 @@ mod tests {
         assert_eq!(stamp(std::time::UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00.000Z");
         assert!(is_zero(&json!(0)) && is_zero(&json!("0s")) && !is_zero(&json!("5m")) && !is_zero(&Value::Null) && !is_zero(&json!(-1)));
         assert_eq!(digest("a").len(), 64);
-        let m = |id: &str| TextModel { id: id.into(), label: id.into(), vram: 1.0, ram: 1.0, ram_all: 1.0, large: false, backend: "llama".into(), ctx: 0, aliases: vec![] };
+        let m = |id: &str| TextModel { id: id.into(), label: id.into(), vram: 1.0, ram: 1.0, ram_all: 1.0, large: false, backend: "llama".into(), ctx: 0, aliases: vec![], cost: Default::default() };
         let all = [m("llama:a"), m("llama:b"), m("b")];
         assert_eq!([shown(&all, "llama:a"), shown(&all, "llama:b"), shown(&all, "b")], ["a:latest", "llama:b:latest", "b:latest"]);
     }

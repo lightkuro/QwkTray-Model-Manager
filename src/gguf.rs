@@ -181,6 +181,41 @@ impl Layout {
     pub fn kv_bytes(&self, ctx: u32) -> u64 {
         self.kv_full_per_token * ctx as u64 + self.kv_swa_per_token * ctx.min(self.swa_window) as u64
     }
+
+    /// Fill in what a token of context takes, from the model's settings.
+    pub fn count_context(&mut self, m: &Meta, nums: &BTreeMap<String, f64>, lists: &BTreeMap<String, Vec<f64>>) {
+        let get = |suffix: &str| nums.get(&format!("{}.{suffix}", m.arch)).copied();
+        let list = |suffix: &str| lists.get(&format!("{}.{suffix}", m.arch));
+        let heads = get("attention.head_count").unwrap_or(0.0);
+        let embd = get("embedding_length").unwrap_or(0.0);
+        let head_dim = if heads > 0.0 { embd / heads } else { 0.0 };
+        let k = get("attention.key_length").unwrap_or(head_dim);
+        let v = get("attention.value_length").unwrap_or(head_dim);
+        let k_swa = get("attention.key_length_swa").unwrap_or(k);
+        let v_swa = get("attention.value_length_swa").unwrap_or(v);
+        self.swa_window = get("attention.sliding_window").unwrap_or(0.0) as u32;
+        let (mut full, mut swa) = (0.0, 0.0);
+        for l in 0..m.layers as usize {
+            // recurrent (state-space / linear-attention) layers keep a small fixed state, not a cache that grows with
+            // the context: listed per layer, or (Qwen 3.5) every layer but each full_attention_interval-th one
+            if list("attention.recurrent_layers").and_then(|r| r.get(l)).is_some_and(|x| *x != 0.0) {
+                continue;
+            }
+            let listed = list("attention.recurrent_layers").is_some() || list("attention.head_count_kv").is_some();
+            if !listed && get("full_attention_interval").filter(|n| *n >= 1.0).is_some_and(|n| (l + 1) % (n as usize) != 0) {
+                continue;
+            }
+            let kvh = list("attention.head_count_kv").and_then(|h| h.get(l).copied()).or(get("attention.head_count_kv")).unwrap_or(heads);
+            let windowed = self.swa_window > 0 && list("attention.sliding_window_pattern").and_then(|p| p.get(l)).is_some_and(|x| *x != 0.0);
+            if windowed {
+                swa += kvh * (k_swa + v_swa) * 2.0;
+            } else {
+                full += kvh * (k + v) * 2.0;
+            }
+        }
+        self.kv_full_per_token = full as u64;
+        self.kv_swa_per_token = swa as u64;
+    }
 }
 
 /// The model's layout from its header and tensor list (all parts of a split file). Nothing past the header is read.
@@ -230,37 +265,7 @@ pub fn layout(path: &Path) -> io::Result<Layout> {
         }
     }
     if let Some((m, nums, lists)) = first {
-        let get = |suffix: &str| nums.get(&format!("{}.{suffix}", m.arch)).copied();
-        let list = |suffix: &str| lists.get(&format!("{}.{suffix}", m.arch));
-        let heads = get("attention.head_count").unwrap_or(0.0);
-        let embd = get("embedding_length").unwrap_or(0.0);
-        let head_dim = if heads > 0.0 { embd / heads } else { 0.0 };
-        let k = get("attention.key_length").unwrap_or(head_dim);
-        let v = get("attention.value_length").unwrap_or(head_dim);
-        let k_swa = get("attention.key_length_swa").unwrap_or(k);
-        let v_swa = get("attention.value_length_swa").unwrap_or(v);
-        out.swa_window = get("attention.sliding_window").unwrap_or(0.0) as u32;
-        let (mut full, mut swa) = (0.0, 0.0);
-        for l in 0..m.layers as usize {
-            // recurrent (state-space / linear-attention) layers keep a small fixed state, not a cache that grows with
-            // the context: listed per layer, or (Qwen 3.5) every layer but each full_attention_interval-th one
-            if list("attention.recurrent_layers").and_then(|r| r.get(l)).is_some_and(|x| *x != 0.0) {
-                continue;
-            }
-            let listed = list("attention.recurrent_layers").is_some() || list("attention.head_count_kv").is_some();
-            if !listed && get("full_attention_interval").filter(|n| *n >= 1.0).is_some_and(|n| (l + 1) % (n as usize) != 0) {
-                continue;
-            }
-            let kvh = list("attention.head_count_kv").and_then(|h| h.get(l).copied()).or(get("attention.head_count_kv")).unwrap_or(heads);
-            let windowed = out.swa_window > 0 && list("attention.sliding_window_pattern").and_then(|p| p.get(l)).is_some_and(|x| *x != 0.0);
-            if windowed {
-                swa += kvh * (k_swa + v_swa) * 2.0;
-            } else {
-                full += kvh * (k + v) * 2.0;
-            }
-        }
-        out.kv_full_per_token = full as u64;
-        out.kv_swa_per_token = swa as u64;
+        out.count_context(&m, &nums, &lists);
     }
     Ok(out)
 }
@@ -293,7 +298,7 @@ pub struct Abilities {
     pub thinks: bool,
 }
 
-fn abilities_in(model: &Meta, projector: Option<&Meta>) -> Abilities {
+pub fn abilities_in(model: &Meta, projector: Option<&Meta>) -> Abilities {
     let t = model.chat_template.as_deref().unwrap_or("");
     Abilities {
         sees: projector.is_some_and(|p| p.sees),

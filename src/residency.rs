@@ -5,9 +5,12 @@
 //! - keep: stays loaded; only a large model (or the user) unloads it, and it comes back after.
 //! - manual: requests never load it.
 //!
+//! One text model can be the default ("keep" on a text model): other models push it out like any other, and it comes
+//! back once none of them was used for a while (`default_back`).
+//!
 //! A large model gets the machine to itself: loading it unloads every other model, kept ones included.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Policy {
@@ -124,6 +127,17 @@ pub fn to_restore(units: &[Unit], room: Room) -> Vec<String> {
     out
 }
 
+/// The default text model is out: may it come back now, and which loaded models go for it? Only once no other model on
+/// the GPU was used for `after`. `used`: how long ago a model was used last (None: not since the tray started).
+pub fn default_back(units: &[Unit], id: &str, room: Room, after: Duration, used: &dyn Fn(&str) -> Option<Duration>) -> Option<Vec<String>> {
+    if units.iter().any(|u| u.id == id && u.loaded) || units.iter().any(|u| !u.cpu && u.id != id && used(&u.id).is_some_and(|t| t < after)) {
+        return None;
+    }
+    // a voice kept loaded makes room too: it had its time, and it comes back with its next request
+    let all: Vec<Unit> = units.iter().map(|u| Unit { policy: if u.policy == Policy::Keep { Policy::Auto } else { u.policy }, ..u.clone() }).collect();
+    plan(&all, id, room, false).ok()
+}
+
 /// Loaded models that a large loaded model says must go (it got loaded some other way, e.g. a request straight to Strata).
 pub fn crowding(units: &[Unit]) -> Vec<String> {
     // of two large ones, the one used last stays
@@ -136,7 +150,6 @@ pub fn crowding(units: &[Unit]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn u(id: &str, vram: f64, large: bool, policy: Policy, loaded: bool, age: u64) -> Unit {
         Unit { id: id.into(), vram, ram: 1.0, large, policy, loaded, last_used: Instant::now() - Duration::from_secs(age), cpu: false }
@@ -196,6 +209,26 @@ mod tests {
         units[1].loaded = true;
         units[0].loaded = true;
         assert_eq!(crowding(&units), vec!["breeze".to_string()]);
+    }
+
+    #[test]
+    fn the_default_comes_back_once_the_others_are_quiet() {
+        let after = Duration::from_secs(300);
+        let mut units = vec![u("def", 7.0, false, Policy::Auto, false, 0), u("big", 11.0, true, Policy::Auto, true, 0), u("voice", 4.5, false, Policy::Keep, false, 0)];
+        let ago = |big: Option<u64>, voice: Option<u64>| move |id: &str| match id { "big" => big, "voice" => voice, _ => Some(1) }.map(Duration::from_secs);
+        assert_eq!(default_back(&units, "def", ROOM, after, &ago(Some(100), None)), None, "in use a moment ago");
+        assert_eq!(default_back(&units, "def", ROOM, after, &ago(Some(301), None)), Some(vec!["big".to_string()]));
+        assert_eq!(default_back(&units, "def", ROOM, after, &ago(None, None)), Some(vec!["big".to_string()]), "nothing used since the start");
+        // another one used meanwhile counts, loaded or not; one on the CPU never does
+        assert_eq!(default_back(&units, "def", ROOM, after, &ago(Some(301), Some(20))), None);
+        units[2].cpu = true;
+        assert!(default_back(&units, "def", ROOM, after, &ago(Some(301), Some(20))).is_some());
+        // a kept voice it doesn't fit beside goes, too
+        units[2].cpu = false;
+        (units[1].loaded, units[2].loaded) = (false, true);
+        assert_eq!(default_back(&units, "def", ROOM, after, &ago(None, Some(301))), Some(vec!["voice".to_string()]));
+        units[0].loaded = true;
+        assert_eq!(default_back(&units, "def", ROOM, after, &ago(None, None)), None, "it's there already");
     }
 
     #[test]

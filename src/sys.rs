@@ -17,6 +17,59 @@ pub struct Gpu {
     pub util: Option<u32>,
 }
 
+/// How busy the CPU is, all cores together: Windows counts the time spent idle and working, this compares two looks.
+#[derive(Default)]
+pub struct CpuLoad {
+    idle: u64,
+    all: u64,
+    pct: Option<f64>,
+    /// the models' processes: CPU time at the last look, and their part of the load since
+    procs: Vec<(u32, u64)>,
+    models_pct: Option<f64>,
+}
+
+impl CpuLoad {
+    /// The CPU's load (%), and what the processes in `pids` take (None: there are none).
+    pub fn read(&mut self, pids: &[u32]) -> (Option<f64>, Option<Models>) {
+        let work: Vec<(u32, f64, u64)> = pids.iter().filter_map(|p| proc_work(*p).map(|w| (*p, w.0, w.1))).collect();
+        let pct = self.load(work.iter().map(|w| (w.0, w.2)).collect());
+        let models = (!work.is_empty()).then(|| Models {
+            vram: work.iter().filter_map(|w| vram_of(w.0)).sum(),
+            ram: work.iter().map(|w| w.1).sum(),
+            cpu: self.models_pct,
+        });
+        (pct, models)
+    }
+
+    fn load(&mut self, procs: Vec<(u32, u64)>) -> Option<f64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        let mut t: [FILETIME; 3] = unsafe { std::mem::zeroed() };
+        let [idle, kernel, user] = &mut t;
+        if unsafe { windows_sys::Win32::System::Threading::GetSystemTimes(idle, kernel, user) } == 0 {
+            return None;
+        }
+        let [idle, kernel, user] = t.map(|f| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64);
+        self.take(idle, kernel + user, procs) // the kernel's time includes the idle time
+    }
+
+    /// Times in 100 ns, summed over the cores. The first look has nothing to compare with, and two very close
+    /// together (under 50 ms of a core's time) say little: the last answer stays.
+    fn take(&mut self, idle: u64, all: u64, procs: Vec<(u32, u64)>) -> Option<f64> {
+        let (d_idle, d_all) = (idle.saturating_sub(self.idle), all.saturating_sub(self.all));
+        if self.all != 0 && d_all < 500_000 * std::thread::available_parallelism().map_or(1, |n| n.get() as u64) {
+            return self.pct;
+        }
+        if self.all != 0 {
+            self.pct = Some((1.0 - d_idle as f64 / d_all as f64).clamp(0.0, 1.0) * 100.0);
+            // (a process seen for the first time counts from the next look on)
+            let worked: u64 = procs.iter().filter_map(|(p, t)| self.procs.iter().find(|o| o.0 == *p).map(|o| t.saturating_sub(o.1))).sum();
+            self.models_pct = Some((worked as f64 / d_all as f64).clamp(0.0, 1.0) * 100.0);
+        }
+        (self.idle, self.all, self.procs) = (idle, all, procs);
+        self.pct
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Ram {
     pub used: f64,
@@ -90,6 +143,38 @@ pub fn vram_of(pid: u32) -> Option<f64> {
     PROC_VRAM.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == pid).map(|p| p.1)
 }
 
+/// What the models running on this PC take, for bars that tell them from everything else.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Models {
+    pub vram: f64, // GiB
+    pub ram: f64,  // GiB, what's really in RAM (a model file read through Windows' cache included)
+    /// % of the whole CPU
+    pub cpu: Option<f64>,
+}
+
+/// The programs of the loaded voice and image models (the text model's engine is known by its name).
+pub static SERVICE_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// A process's RAM in use (GiB) and the CPU time it has had (100 ns, all cores).
+fn proc_work(pid: u32) -> Option<(f64, u64)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let (mut created, mut exited, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+        let ok = GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 && GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(h);
+        let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        ok.then(|| (pmc.WorkingSetSize as f64 / GIB, ticks(kernel) + ticks(user)))
+    }
+}
+
 /// Windows' GPU memory counters, per card and per process: cheap to read every few seconds.
 pub struct GpuCounters {
     query: PDH_HQUERY,
@@ -148,7 +233,7 @@ fn is_engine(pid: u32) -> bool {
         CloseHandle(h);
         ok && String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase().ends_with(r"\strata.exe") || {
             let p = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
-            ok && p.ends_with(r"\llama-server.exe")
+            ok && (p.ends_with(r"\llama-server.exe") || p.ends_with(r"\basalt.exe"))
         }
     }
 }
@@ -156,6 +241,11 @@ fn is_engine(pid: u32) -> bool {
 const GIB: f64 = (1u64 << 30) as f64;
 
 impl GpuCounters {
+    /// The text model engines seen in the last reading.
+    pub fn engines(&self) -> Vec<u32> {
+        self.names.iter().filter(|(_, engine)| **engine).map(|(p, _)| *p).collect()
+    }
+
     pub fn open() -> Option<GpuCounters> {
         unsafe {
             let mut query: PDH_HQUERY = std::ptr::null_mut();
@@ -357,9 +447,33 @@ pub fn started_at(pid: u32) -> Option<u64> {
     }
 }
 
+/// Wait until a process has ended, at most this long. False: it's still there.
+pub fn ended(pid: u32, within: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return true;
+        }
+        let r = WaitForSingleObject(h, within.as_millis() as u32) != WAIT_TIMEOUT;
+        CloseHandle(h);
+        r
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_until_a_process_has_ended() {
+        let mut p = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(!ended(p.id(), ms(100)), "still running");
+        p.kill().unwrap();
+        assert!(ended(p.id(), ms(5000)));
+    }
 
     #[test]
     fn finds_who_listens_on_a_port_and_reads_it() {
@@ -387,5 +501,30 @@ mod tests {
             assert!(unsafe { GetHandleInformation(s.as_raw_socket() as usize as HANDLE, &mut f) } != 0);
             assert_eq!(f & HANDLE_FLAG_INHERIT, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_load_is_the_share_of_time_not_idle() {
+        let mut c = CpuLoad::default();
+        assert_eq!(c.take(1_000, 2_000, vec![(7, 500)]), None, "nothing to compare with yet");
+        let s = 10_000_000 * 1000; // plenty of time for any number of cores
+        assert_eq!(c.take(1_000 + s / 4 * 3, 2_000 + s, vec![(7, 500 + s / 10), (8, s)]), Some(25.0));
+        assert_eq!(c.models_pct, Some(10.0), "process 8 is new: nothing to compare yet");
+        assert_eq!(c.take(1_000 + s / 4 * 3, 2_001 + s, vec![]), Some(25.0), "too soon to say");
+        // and the real thing
+        let mut c = CpuLoad::default();
+        let me = [std::process::id()];
+        c.read(&me);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (pct, models) = c.read(&me);
+        assert!((0.0..=100.0).contains(&pct.unwrap()));
+        let m = models.unwrap();
+        assert!(m.ram > 0.001 && m.ram < 8.0 && m.cpu.unwrap() <= 100.0, "{m:?}");
+        assert_eq!(c.read(&[]).1, None);
     }
 }

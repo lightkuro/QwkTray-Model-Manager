@@ -16,6 +16,15 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// A game, a film or a presentation fills the screen (what Windows itself goes by to hold back notifications).
+pub fn full_screen() -> bool {
+    if cfg!(test) {
+        return false; // whatever is on the screen meanwhile
+    }
+    let mut st: QUERY_USER_NOTIFICATION_STATE = 0;
+    unsafe { SHQueryUserNotificationState(&mut st) == 0 && matches!(st, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) }
+}
+
 pub fn now_filetime() -> u64 {
     let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { GetSystemTimeAsFileTime(&mut ft) };
@@ -252,6 +261,7 @@ pub fn first_dir(dirs: &[&Path]) -> std::path::PathBuf {
 }
 
 pub const GGUF_FILES: (&str, &str) = ("Add a llama.cpp model", "GGUF models (*.gguf)\0*.gguf\0All files\0*.*\0\0");
+pub const BASALT_FILES: (&str, &str) = ("Add a Basalt model", "Basalt models (*.basalt)\0*.basalt\0\0");
 pub const START_FILES: (&str, &str) = ("The file you start the app with", "Start files (*.bat, *.cmd, *.exe)\0*.bat;*.cmd;*.exe\0\0");
 
 /// The Open dialog for one file (modal to `owner`), opened in `dir`. None when cancelled.
@@ -279,7 +289,7 @@ pub fn pick_file(owner: isize, (title, filter): (&str, &str), dir: &Path) -> Opt
 }
 
 /// For the self-test: our open dialog with this title, what its address bar says, and closing it.
-#[cfg(feature = "private")]
+#[cfg(feature = "self-test")]
 pub fn dialog(title: &str) -> Option<isize> {
     let h = unsafe { FindWindowW(wide("#32770").as_ptr(), wide(title).as_ptr()) };
     let mut pid = 0;
@@ -287,7 +297,7 @@ pub fn dialog(title: &str) -> Option<isize> {
     (!h.is_null() && pid == std::process::id()).then_some(h as isize)
 }
 
-#[cfg(feature = "private")]
+#[cfg(feature = "self-test")]
 pub fn texts_in(dialog: isize) -> String {
     unsafe extern "system" fn each(h: HWND, out: LPARAM) -> i32 {
         let mut b = [0u16; 300];
@@ -303,7 +313,7 @@ pub fn texts_in(dialog: isize) -> String {
     out
 }
 
-#[cfg(feature = "private")]
+#[cfg(feature = "self-test")]
 pub fn close(dialog: isize) {
     unsafe { PostMessageW(dialog as _, WM_CLOSE, 0, 0) };
 }

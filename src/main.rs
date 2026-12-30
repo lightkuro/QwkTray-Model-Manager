@@ -3,8 +3,13 @@
 //! Shows Qwen's state and the machine's memory at a glance, starts/stops/unloads it with no console window,
 //! starts with Windows, and warns about full memory and slowdowns.
 
+mod addons;
 mod arrange;
+mod basalt;
 mod config;
+mod ctxscale;
+mod docs;
+mod engine;
 mod files;
 mod folders;
 mod gateway;
@@ -12,10 +17,12 @@ mod get;
 mod get_ui;
 mod gguf;
 mod guide;
+mod cputemp;
 mod hotspot;
 mod icons;
 mod image_apps;
 mod jobs;
+mod link;
 mod llama;
 mod mcp;
 mod monitor;
@@ -30,6 +37,8 @@ mod speedtest;
 mod share;
 mod strata;
 mod sys;
+mod temp_link;
+mod tempget;
 mod tray;
 mod turns;
 mod update;
@@ -47,7 +56,8 @@ use std::time::{Duration, Instant};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use config::{LLAMA_PREFIX, PRESET, Paths, Preset, Settings};
+use config::{BASALT_PREFIX, LLAMA_PREFIX, PRESET, Paths, Preset, Rest, Settings};
+use engine::{Engine, Own, plain};
 use monitor::{MemoryWatch, Sample, Speed, SpillWatch};
 use strata::Server;
 
@@ -56,11 +66,12 @@ include!(concat!(env!("OUT_DIR"), "/mirror.rs"));
 
 static LOG: OnceLock<PathBuf> = OnceLock::new();
 
-/// Set while the model in use is a llama.cpp one: (logs folder, model name), for the poller.
-static LLAMA_ACTIVE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+/// Set while the tray starts the model in use itself (llama.cpp, Basalt): who runs it, the logs folder and its name,
+/// for the poller.
+static OWN_ACTIVE: Mutex<Option<(Engine, PathBuf, String)>> = Mutex::new(None);
 
 fn set_backend(p: &Paths) {
-    *LLAMA_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = p.llama.as_ref().map(|m| (p.log_dir.clone(), m.name.clone()));
+    *OWN_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = p.own.as_ref().map(|m| (m.engine(), p.log_dir.clone(), m.name().to_string()));
 }
 
 pub fn log(msg: &str) {
@@ -150,6 +161,9 @@ struct App {
     /// llama.cpp: when it last served something (for the idle stop) and its request count then
     llama_active: Instant,
     llama_reqs: i64,
+    /// when the text model's server last answered something, and (model, its count of requests) then
+    text_used: Option<Instant>,
+    text_reqs: (String, i64),
     /// a file dialog is open over the panel (losing focus to it mustn't hide the panel)
     picking: bool,
     /// the model lists (the panel's switcher, Settings › Models) and the widget's choices, updated in place
@@ -169,6 +183,16 @@ struct App {
     packs_key: String,
     /// "Keep offline" in the ☰ menu: the gateway stays closed and nothing starts until it's turned off, or Start
     halted: bool,
+    /// the add-ons in their folder, and the one waiting for "Turn on"
+    addons: Vec<addons::Addon>,
+    addon_ask: Option<String>,
+    /// an app has the model running with another context than the user set: (model, context, app), until it's unloaded
+    app_ctx: Option<(String, u32, String)>,
+    /// the context the text model was last started with, and Strata presets that keep one from an app until the next start
+    run_ctx: u32,
+    ctx_touched: std::collections::HashSet<String>,
+    /// what's going on wasn't the user's doing: no notification
+    quiet: bool,
     /// Jan's models folder, looked up once at start (for "Use Jan's models" and "from Jan")
     jan_dir: Option<PathBuf>,
     /// the panel's selected model tab: "" for the text model, else a voice or image model's id
@@ -181,7 +205,7 @@ struct App {
     status_since: Instant,
     /// the first-run page: what's ticked, what was found, and whether it's looking now
     welcome: Welcome,
-    /// the "Get a model" page, and the download that's running
+    /// the Installs page, and the download that's running
     get: get_ui::Get,
     /// Extensions › Add an image app: what the Test button found, and how that went (0 not tested, 1 testing,
     /// 2 found, 3 not found), for which "kind|address"
@@ -199,6 +223,11 @@ struct App {
     tailnet_name: Option<String>,
     share_error: String,
     sharing_busy: bool,
+    /// Multi-device sharing: pairing now, what went wrong with it, and since when Tailscale is asked (or wouldn't pass the port on)
+    two_joining: bool,
+    two_msg: String,
+    two_busy: bool,
+    two_failed: Option<Instant>,
 }
 
 /// The speed tests asked for.
@@ -323,7 +352,14 @@ fn main() {
         .select()
         .expect("no winit backend");
 
+    let lost = Settings::rescue(&paths.settings);
     let mut settings = Settings::load(&paths.settings);
+    if let Some((why, copy)) = &lost {
+        log(&format!("the settings file can't be read ({why}): starting with the usual settings, {}",
+                     copy.as_ref().map(|c| format!("the old file is kept as {c}")).unwrap_or("saving nothing, as it couldn't be copied".into())));
+        settings.hold = copy.is_none();
+        settings.save(&paths.settings); // or it would be copied again at the next start
+    }
     // Starting with Windows is the user's choice (first-run page, Settings, Task Manager); only a moved exe is fixed.
     config::refresh_autostart_path(&paths.exe);
     settings.autostart_registered = true;
@@ -375,11 +411,13 @@ fn main() {
     set_backend(&paths);
     let port = Arc::new(AtomicU16::new(paths.port));
     let hotspot_on = Arc::new(AtomicBool::new(settings.ext("hotspot")));
+    tempget::ON.store(settings.ext("cputemp"), Ordering::Relaxed);
     start_polling(port.clone(), rx, fast.clone(), hotspot_on.clone());
 
     let jan_dir = settings.may_look(setup::JAN).then(folders::jan_models_dir).flatten();
     let welcome = Welcome::new(&settings);
     let get = get_ui::Get::new(&ui.global::<Bridge>());
+    let addons = addons::load(&addons::dir(&paths.settings));
     let a = App {
         paths,
         settings,
@@ -424,6 +462,8 @@ fn main() {
         moved_at: Instant::now(),
         llama_active: Instant::now(),
         llama_reqs: 0,
+        text_used: None,
+        text_reqs: Default::default(),
         picking: false,
         models,
         all_models,
@@ -436,6 +476,12 @@ fn main() {
         mcp_key: String::new(),
         packs_key: String::new(),
         halted: false,
+        addons,
+        addon_ask: None,
+        app_ctx: None,
+        run_ctx: 0,
+        ctx_touched: Default::default(),
+        quiet: false,
         testing: String::new(),
         tests: Tests::default(),
         jan_dir,
@@ -453,6 +499,10 @@ fn main() {
         tailnet_name: None,
         share_error: String::new(),
         sharing_busy: false,
+        two_joining: false,
+        two_msg: String::new(),
+        two_busy: false,
+        two_failed: None,
     };
     let hub_settings = a.settings.clone();
     let hub_logs = a.paths.log_dir.clone();
@@ -460,15 +510,32 @@ fn main() {
     if hub_settings.ext("gateway") {
         start_gateway(hub_settings, hub_logs);
     }
+    app(sync_addons);
     app(|a| load_presets(a, true)); // the gateway needs every model's name, not just the current one
     app(refresh);
     app(sync_sharing);
     // once the event loop runs: a window shown before that never appears
-    later(|a| if !a.settings.setup_done { open_full(a, Some("welcome")) });
+    later(move |a| {
+        if let Some((why, copy)) = lost {
+            a.ui.global::<Bridge>().set_lost(lost_text(&why, copy.as_deref()).into());
+            open_full(a, Some("general"));
+        } else if !a.settings.setup_done {
+            open_full(a, Some("welcome"));
+        }
+    });
 
     let _ = slint::run_event_loop_until_quit();
     app(|a| a.tray.remove());
     log("tray quit");
+}
+
+/// What Settings says when the settings file couldn't be read.
+fn lost_text(why: &str, copy: Option<&str>) -> String {
+    let next = match copy {
+        Some(c) => format!("Your old file is kept as {c}. To get your settings back: quit QwkTray, fix the copy and save it as tray-settings.json."),
+        None => "The file couldn't be copied either, so it's left as it is, and what you change now isn't saved. Quit QwkTray, fix the file and start again.".into(),
+    };
+    format!("QwkTray couldn't read its settings file, so it started with the usual settings. {next}\n\nWhat's wrong: {why}")
 }
 
 /// `QwkTray.exe --probe`: read everything once and print what the panel would show (for checking from a shell).
@@ -477,6 +544,11 @@ fn probe() {
     let settings = Settings::load(&paths.settings);
     let (gpu_name, vram_total) = sys::gpu_info().unwrap_or_default();
     let mut counters = sys::GpuCounters::open();
+    let mut cpu = sys::CpuLoad::default();
+    if let Some(c) = &mut counters {
+        c.read();
+        cpu.read(&c.engines());
+    }
     std::thread::sleep(Duration::from_millis(300));
     let mut paths = paths;
     paths.look(&settings);
@@ -486,7 +558,10 @@ fn probe() {
     set_backend(&paths);
     let hotspot = settings.ext("hotspot").then(hotspot::Hotspot::open).flatten();
     let hotspot_now = hotspot.as_ref().and_then(|h| h.read());
-    let sample = read_sample(paths.port, &mut counters, &gpu_name, vram_total, &mut None, hotspot_now);
+    let mut sample = read_sample(paths.port, &mut counters, &gpu_name, vram_total, &mut None, hotspot_now);
+    (sample.cpu, sample.models) = cpu.read(&counters.as_ref().map(|c| c.engines()).unwrap_or_default());
+    sample.cpu_temp = cputemp::read();
+    println!("cpu: {:?} %, temperature {:?}; models {:?}", sample.cpu, sample.cpu_temp, sample.models);
     let health = sample.health.unwrap_or(Server::Down);
     if let Some(m) = sample.mem {
         println!("gpu memory: {:.1} GB used, {:.1} GB shared; text model {} dedicated, {} shared", m.used, m.shared,
@@ -496,6 +571,8 @@ fn probe() {
     if let Some(m) = &sample.metrics {
         speed.update(m);
     }
+    speed.remembered = settings.last_speeds.get(&paths.preset).copied();
+    speed.tested = tested(&settings, &paths.preset).filter(|(_, fresh)| *fresh).map(|(t, _)| t.tok_s);
     let live = health != Server::Down;
     let v = monitor::build(&settings, &sample, &speed, health == Server::Ready, live);
     println!("status: {health:?}");
@@ -509,6 +586,7 @@ fn probe() {
 
 /// The Bridge callbacks: the same for the panel and the full settings window, except closing.
 fn wire_bridge(b: &Bridge, full: bool) {
+    wire_ctx(b);
     b.on_action(|name| {
         let name = name.to_string();
         later(move |a| action(a, &name));
@@ -669,6 +747,8 @@ fn start_polling(port: Arc<AtomicU16>, rx: mpsc::Receiver<()>, fast: Arc<AtomicB
                      r.used, r.total));
         let mut started: Option<(u16, f64)> = None;
         let mut hotspot: Option<hotspot::Hotspot> = None;
+        let mut cpu = sys::CpuLoad::default();
+        let mut keeper = tempget::Keeper::new();
         loop {
             if !hotspot_on.load(Ordering::Relaxed) {
                 hotspot = None; // unload NVAPI while the module is off
@@ -676,7 +756,14 @@ fn start_polling(port: Arc<AtomicU16>, rx: mpsc::Receiver<()>, fast: Arc<AtomicB
                 hotspot = hotspot::Hotspot::open();
             }
             let hotspot_now = hotspot.as_ref().and_then(|h| h.read());
-            let sample = read_sample(port.load(Ordering::Relaxed), &mut counters, &gpu_name, vram_total, &mut started, hotspot_now);
+            let mut sample = read_sample(port.load(Ordering::Relaxed), &mut counters, &gpu_name, vram_total, &mut started, hotspot_now);
+            let mut pids = counters.as_ref().map(|c| c.engines()).unwrap_or_default();
+            pids.extend(sys::SERVICE_PIDS.lock().unwrap_or_else(|e| e.into_inner()).iter());
+            pids.sort();
+            pids.dedup();
+            (sample.cpu, sample.models) = cpu.read(&pids);
+            sample.cpu_temp = cputemp::read();
+            keeper.keep(sample.cpu_temp.is_some_and(|t| t.1 == "PawnIO"));
             later(move |a| on_poll(a, sample));
             let wait = if fast.load(Ordering::Relaxed) { 1000 } else { 3000 };
             if let Err(mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(Duration::from_millis(wait)) {
@@ -690,12 +777,12 @@ fn start_polling(port: Arc<AtomicU16>, rx: mpsc::Receiver<()>, fast: Arc<AtomicB
 /// One round of readings: the server, Strata's metrics, Windows' GPU counters, RAM.
 fn read_sample(port: u16, counters: &mut Option<sys::GpuCounters>, gpu_name: &str, vram_total: f64, started: &mut Option<(u16, f64)>,
                hotspot: Option<u32>) -> Sample {
-    let llama = LLAMA_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let health = if llama.is_some() { llama::health(port) } else { strata::health(port) };
-    let metrics = if let Some((log_dir, name)) = &llama {
+    let own = OWN_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let health = own.as_ref().map(|o| o.0).unwrap_or_default().health(port);
+    let metrics = if let Some((engine, log_dir, name)) = &own {
         *started = None;
-        (health == Server::Ready).then(|| llama::metrics(port)).flatten().map(|mut m| {
-            m.started = llama::started(log_dir, name);
+        (health == Server::Ready).then(|| engine.metrics(port)).flatten().map(|mut m| {
+            m.started = engine.started(log_dir, name);
             m
         })
     } else if health != Server::Down {
@@ -723,7 +810,7 @@ fn read_sample(port: u16, counters: &mut Option<sys::GpuCounters>, gpu_name: &st
     } else if hotspot.is_some() {
         gpu = Some(sys::Gpu { hotspot, ..Default::default() });
     }
-    Sample { health: Some(health), metrics, gpu, gpu_name: gpu_name.to_string(), ram: sys::ram(), mem, spill: 0.0 }
+    Sample { health: Some(health), metrics, gpu, gpu_name: gpu_name.to_string(), ram: sys::ram(), mem, ..Default::default() }
 }
 
 fn kick(a: &App) {
@@ -732,19 +819,38 @@ fn kick(a: &App) {
 
 fn on_poll(a: &mut App, sample: Sample) {
     keep_on_top(a);
+    for (id, name) in addons::changed() {
+        if let Some(g) = a.settings.addons.get_mut(&id) {
+            g.on = false;
+        }
+        a.settings.save(&a.paths.settings);
+        a.tray.notify(&format!("{name} is off"), "Its files changed since you turned it on. Look over the change, then turn it on again in Settings › Extensions.");
+    }
     let health = sample.health.unwrap_or(Server::Down);
     let before = a.server;
     a.server = health;
+    if let Some(m) = sample.metrics.as_ref().filter(|_| health == Server::Ready) {
+        let now = (a.paths.preset.clone(), m.total_requests);
+        if m.running > 0 || (a.text_reqs.0 == now.0 && a.text_reqs.1 != now.1) {
+            a.text_used = Some(Instant::now());
+        }
+        a.text_reqs = now;
+    }
+    // gone or unloaded by itself (idle, or for another model): the context an app had it with goes too
+    if a.app_ctx.is_some() && a.op.is_none() && before == Server::Ready && matches!(health, Server::Down | Server::Unloaded) && !waited_on(a) {
+        app_ctx_over(a);
+    }
     // a (re)started server, or another model: make sure it has the chosen thinking default
-    if a.paths.llama.is_some() {
-        llama_idle(a, health);
+    if a.paths.own.is_some() {
+        own_idle(a, health);
     } else if a.op != Some(Op::Test) && before == Server::Down && health != Server::Down && (a.settings.thinking.is_some() || a.settings.thinking_cap > 0) {
         apply_thinking(a);
     }
     if health == Server::Ready {
         a.error = None;
     }
-    if let Some(m) = sample.metrics.as_ref().filter(|_| a.op != Some(Op::Test)) {
+    // (while switching, a reading can still be the old model's)
+    if let Some(m) = sample.metrics.as_ref().filter(|_| !matches!(a.op, Some(Op::Test | Op::Switch))) {
         for (p, v) in a.speed.update(m) {
             if let Some((title, text)) = monitor::verdict_text(v, &p, a.speed.baseline) {
                 log(&format!("{title}: {text}"));
@@ -752,6 +858,11 @@ fn on_poll(a: &mut App, sample: Sample) {
                     a.tray.notify(&title, &text);
                 }
             }
+        }
+    }
+    if let Some(p) = a.speed.last().filter(|_| a.op != Some(Op::Test)) {
+        if a.settings.learn_speed(&a.paths.preset, p.tok_s) {
+            a.settings.save(&a.paths.settings);
         }
     }
     a.sample = sample;
@@ -783,11 +894,12 @@ fn on_poll(a: &mut App, sample: Sample) {
         // At sign-in the tray takes care of Qwen: the server up, the model unloaded until something asks for it.
         if a.autostart_boot {
             match health {
-                Server::Ready if !a.settings.load_on_start => {
+                Server::Ready if !a.settings.load_on_start && !a.settings.stays(&a.paths.preset) => {
                     log("the model was loaded at sign-in: unloading");
                     begin(a, Op::Unload);
                 }
-                Server::Down if a.settings.start_qwen_at_signin => begin(a, Op::Boot),
+                // (a default model of llama.cpp, Basalt or another preset: the gateway loads it, bring_back)
+                Server::Down if a.settings.start_qwen_at_signin && !default_comes(a) && !only_client(a) => begin(a, Op::Boot),
                 _ => {}
             }
         }
@@ -796,6 +908,16 @@ fn on_poll(a: &mut App, sample: Sample) {
         }
     }
     refresh(a);
+}
+
+/// The gateway is on, and loads the default model by itself.
+fn default_comes(a: &App) -> bool {
+    a.settings.ext("gateway") && text_models(a).iter().any(|m| a.settings.is_default(&m.id))
+}
+
+/// Set to Client and paired: the other PC runs the models, so nothing starts here by itself.
+fn only_client(a: &App) -> bool {
+    a.settings.ext("two") && a.settings.ext("gateway") && a.settings.two_mode() == "client" && a.settings.packs_dir.with_file_name("two-pcs.json").is_file()
 }
 
 /// A request is waiting on the model in use: through the gateway, or one its own server counts.
@@ -819,9 +941,9 @@ fn status_key(a: &App) -> &'static str {
         None if a.error.is_some() => "error",
         None => match a.server {
             Server::Ready => "ready",
-            // Strata loads the model with the first request (and llama.cpp while it starts): a request waiting on
+            // Strata loads the model with the first request (llama.cpp and Basalt while they start): a request waiting on
             // an unloaded model means it's loading, not idle
-            Server::Unloaded if a.paths.llama.is_some() || waited_on(a) => "loading",
+            Server::Unloaded if a.paths.own.is_some() || waited_on(a) => "loading",
             Server::Unloaded => "unloaded",
             Server::Down => "down",
         },
@@ -834,6 +956,7 @@ fn refresh(a: &mut App) {
         get_ui::fill(a);
     }
     push_gateway(a);
+    sync_two(a);
     // the flyout is never taller than the screen it's on (it scrolls past that)
     {
         let (x, y) = a.placed.unwrap_or(a.anchor);
@@ -867,9 +990,14 @@ fn refresh(a: &mut App) {
     let live = matches!(a.server, Server::Ready | Server::Unloaded);
     let loaded = a.server == Server::Ready;
     a.speed.tested = tested(&a.settings, &a.paths.preset).filter(|(_, fresh)| *fresh).map(|(t, _)| t.tok_s);
+    a.speed.remembered = a.settings.last_speeds.get(&a.paths.preset).copied();
     let view = monitor::build(&a.settings, &a.sample, &a.speed, loaded, live);
     // with voice or image models running too, the panel has a tab each; a model's tab shows its own numbers
     let svc = service_rows(a);
+    if a.settings.bar_split {
+        let on = a.settings.services.iter().filter(|s| svc.iter().any(|m| m.loaded && m.name.as_str() == s.id));
+        *sys::SERVICE_PIDS.lock().unwrap_or_else(|e| e.into_inner()) = on.filter_map(|s| sys::port_owner(s.port)).collect();
+    }
     if !svc.iter().any(|m| m.loaded && m.name.as_str() == a.mtab) {
         a.mtab.clear();
     }
@@ -899,7 +1027,7 @@ fn refresh(a: &mut App) {
         _ => "Not running. VRAM is free.".into(),
     }.into());
     b.set_subtitle(if a.paths.preset.is_empty() { "No model yet".into() } else { a.settings.model_label(&a.paths.preset).into() });
-    b.set_subtitle_tip(format!("{}\n{} · port {port}\nClick to switch", a.settings.model_label(&a.paths.preset), if a.paths.llama.is_some() { "llama.cpp" } else { "Strata" }).into());
+    b.set_subtitle_tip(format!("{}\n{} · port {port}\nClick to switch", a.settings.model_label(&a.paths.preset), a.paths.engine().name()).into());
     b.set_has_main(p_main.is_some());
     if let Some(m) = p_main {
         b.set_main_bar(m);
@@ -947,12 +1075,16 @@ fn refresh(a: &mut App) {
     b.set_share_error(a.share_error.clone().into());
     b.set_mini(a.mini);
     b.set_model(a.paths.preset.clone().into());
-    let mut all = model_rows(a);
+    let added = model_rows(a);
+    let mut all = added.clone();
+    sort_models(&mut all, &a.settings);
     keep_lists(&a.all_models, &mut all);
     let mut shown: Vec<ModelInfo> = all.iter().filter(|m| !m.hidden || m.name.as_str() == a.paths.preset).cloned().collect();
     keep_lists(&a.models, &mut shown);
     b.set_ctx_restart(shown.iter().any(|m| m.restart));
-    let (groups, cur) = model_groups(&shown, &a.paths.preset, &a.settings.menu_folders, &menu_homes(a));
+    // (the folders keep their order; the models in them are sorted)
+    let listed: Vec<ModelInfo> = added.into_iter().filter(|m| !m.hidden || m.name.as_str() == a.paths.preset).collect();
+    let (groups, cur) = model_groups(&listed, &a.paths.preset, &a.settings.menu_folders, &menu_homes(a));
     if b.get_model_groups().iter().ne(groups.iter().cloned()) {
         b.set_model_groups(ModelRc::new(VecModel::from(groups)));
     }
@@ -968,7 +1100,16 @@ fn refresh(a: &mut App) {
     b.set_opt_mcp(a.settings.mcp_enabled);
     b.set_opt_mcp_images(a.settings.mcp_images.clone().into());
     b.set_opt_hold(a.settings.hold_secs as i32);
+    b.set_opt_default_back(a.settings.default_back_min as i32);
+    let default = text_models(a).into_iter().map(|m| m.id).find(|id| a.settings.is_default(id)).unwrap_or_default();
+    b.set_default_standby(!Engine::of(&default).ends());
+    b.set_opt_default_rest(match a.settings.rest(&default) { Rest::Ready => "ready", Rest::Standby => "standby", Rest::Offline => "offline" }.into());
+    b.set_default_id(default.into());
+    b.set_opt_model_sort_key(a.settings.model_sort.trim_start_matches('-').into());
+    b.set_opt_model_sort_back(a.settings.model_sort.starts_with('-'));
+    b.set_default_name(text_models(a).iter().find(|m| a.settings.is_default(&m.id)).map(|m| a.settings.model_label(&m.id)).unwrap_or_default().into());
     b.set_opt_one_app(a.settings.one_app);
+    b.set_opt_apps_ctx(a.settings.apps_ctx);
     b.set_opt_share_usage(a.settings.share_usage);
     b.set_app_test(a.app_test.0.as_str().into());
     b.set_app_state(a.app_test.1);
@@ -1015,12 +1156,27 @@ fn refresh(a: &mut App) {
         pick(&w.global::<Bridge>());
     }
     b.set_ext_llama(a.settings.ext("llama"));
+    b.set_ext_basalt(a.settings.ext("basalt"));
+    if a.settings.ext("basalt") {
+        let d = &a.settings.basalt_dir;
+        let here = files::is_file(&basalt::exe(d));
+        b.set_has_basalt(here);
+        b.set_basalt_dir(d.display().to_string().into());
+        b.set_basalt_lacks(if here { basalt_lacks(d) } else { "" }.into());
+    }
     b.set_ext_gateway(a.settings.ext("gateway"));
     b.set_ext_services(a.settings.ext("services"));
     b.set_ext_mcp(a.settings.ext("mcp"));
     b.set_ext_sharing(a.settings.ext("sharing"));
+    set_two(a, &b);
     b.set_ext_folders(a.settings.ext("folders"));
     b.set_ext_hotspot(a.settings.ext("hotspot"));
+    let (line, state) = tempget::view();
+    b.set_ext_cputemp(a.settings.ext("cputemp") && state == "here");
+    b.set_cputemp_line(line.into());
+    b.set_cputemp_plain(tempget::plain());
+    b.set_card_gb(a.sample.gpu.map(|g| g.total).unwrap_or(0.0) as f32);
+    b.set_cputemp_state(state.into());
     let jan = a.jan_dir.clone();
     b.set_model_folders(ModelRc::new(VecModel::from(
         a.settings
@@ -1075,7 +1231,7 @@ fn refresh(a: &mut App) {
     sync(&a.all_models, all);
     sync(&a.services, svc);
     b.set_side_left(side_left(a));
-    let cfg = format!("{:?}{}{}{}", a.settings.items, a.settings.bar_style, a.settings.small_style, a.settings.ext("hotspot"));
+    let cfg = format!("{:?}{}{}{}{}", a.settings.items, a.settings.bar_style, a.settings.small_style, a.settings.ext("hotspot"), a.settings.bar_split);
     if cfg != a.panel_cfg {
         panel_settings(&b, &a.settings);
         a.panel_cfg = cfg;
@@ -1095,17 +1251,9 @@ fn refresh(a: &mut App) {
     b.set_opencode(files::is_file(&a.paths.opencode));
     b.set_has_chat(files::is_file(&a.paths.chat));
     b.set_opt_ollama(a.settings.as_ollama());
-    #[cfg(feature = "private")]
-    {
-        let rows: Vec<ExtraRow> = gateway::hub()
-            .map(|h| gateway::app_pages::rows(h))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, title, body, on, link)| ExtraRow { key: key.into(), title: title.into(), body: body.into(), on, link: link.into() })
-            .collect();
-        if b.get_extra_rows().iter().ne(rows.iter().cloned()) {
-            b.set_extra_rows(ModelRc::new(VecModel::from(rows)));
-        }
+    let rows = addon_rows(a);
+    if b.get_addon_rows().iter().ne(rows.iter().cloned()) {
+        b.set_addon_rows(ModelRc::new(VecModel::from(rows)));
     }
     let running = a.op == Some(Op::Test) || !a.tests.queue.is_empty();
     b.set_tests_running(running);
@@ -1220,6 +1368,7 @@ fn refresh(a: &mut App) {
         autostart,
         opencode: files::is_file(&a.paths.opencode),
         chat: files::is_file(&a.paths.chat),
+        sharing: (a.settings.ext("two") && a.settings.two_lend && gateway::hub().is_some_and(|h| h.two_paired())).then_some(a.settings.two_paused),
     });
     a.fast.store(a.visible || busy || key == "loading" || a.full.is_some(), Ordering::Relaxed);
     if a.full.is_some() {
@@ -1255,8 +1404,8 @@ fn set_port(a: &mut App, value: &str) {
         toast(a, "Wait for the current step to finish");
         return;
     }
-    if a.settings.llama_models.iter().any(|m| m.port == target) {
-        toast(a, &format!("A llama.cpp model uses port {target}"));
+    if a.settings.llama_models.iter().any(|m| m.port == target) || a.settings.basalt_models.iter().any(|m| m.port == target) {
+        toast(a, &format!("Another model uses port {target}"));
         return;
     }
     if std::net::TcpListener::bind(("127.0.0.1", target)).is_err() {
@@ -1267,7 +1416,7 @@ fn set_port(a: &mut App, value: &str) {
     a.settings.strata_port = target;
     a.settings.save(&a.paths.settings);
     log(&format!("Strata port: {} -> {target}", old.1));
-    if a.paths.llama.is_some() {
+    if a.paths.own.is_some() {
         toast(a, &format!("Strata models use port {target} from now on"));
         refresh(a);
         return;
@@ -1365,6 +1514,105 @@ fn sync_sharing(a: &mut App) {
     refresh(a);
 }
 
+/// Multi-device sharing, in Settings and on the panel.
+fn set_two(a: &App, b: &Bridge) {
+    let on = a.settings.ext("two");
+    b.set_ext_two(on);
+    if !on {
+        return;
+    }
+    let v = gateway::hub().map(|h| h.two_view()).unwrap_or_default();
+    b.set_two_paired(v.paired);
+    b.set_two_ok(v.reachable);
+    b.set_two_free(v.free);
+    b.set_two_name(v.name.into());
+    b.set_two_line(v.line.into());
+    b.set_two_detail(v.detail.into());
+    b.set_two_models(if v.reachable && a.settings.two_use { format!("{} on both PCs, {} only there", match v.shared { 1 => "1 model".into(), n => format!("{n} models") }, v.more) } else { String::new() }.into());
+    b.set_two_out(v.out.into());
+    b.set_two_guest(v.guest.into());
+    b.set_two_code(v.code.into());
+    b.set_two_code_mins(v.code_mins as i32);
+    b.set_two_addr(if v.addrs.is_empty() { "looking…".into() } else { v.addrs.join(" or ") }.into());
+    b.set_two_msg(if a.two_msg.is_empty() { v.error } else { a.two_msg.clone() }.into());
+    b.set_two_joining(a.two_joining);
+    b.set_two_lend(a.settings.two_lend);
+    b.set_two_use(a.settings.two_use);
+    b.set_two_lan(a.settings.two_lan);
+    b.set_two_turns(a.settings.two_turns());
+    b.set_two_quiet(a.settings.two_quiet_min as i32);
+    b.set_two_send(a.settings.two_send.as_str().into());
+    b.set_two_wait(a.settings.two_wait);
+    b.set_two_fallback(a.settings.two_fallback);
+    b.set_two_paused(a.settings.two_paused);
+    let list = shared_models(a);
+    b.set_two_share(match (&a.settings.two_only, list.iter().filter(|m| m.on).count()) {
+        (None, _) => "all",
+        (_, 0) => "none",
+        _ => "some",
+    }.into());
+    b.set_two_share_line(match (&a.settings.two_only, list.iter().filter(|m| m.on).count()) {
+        (None, _) => "All, and any you add later".into(),
+        (_, 0) => "None: it can't use this PC".to_string(),
+        (_, n) => format!("{n} of {}. New ones stay off", list.len()),
+    }.into());
+    if b.get_two_list().iter().ne(list.iter().cloned()) {
+        b.set_two_list(ModelRc::new(VecModel::from(list)));
+    }
+    b.set_two_tailnet(a.settings.two_tailnet);
+}
+
+/// Every model here, and whether the other PC may use it.
+fn shared_models(a: &App) -> Vec<PinInfo> {
+    let s = &a.settings;
+    let text = text_models(a).into_iter().map(|m| m.id);
+    let ids = text.chain(s.services.iter().map(|v| v.id.clone()));
+    ids.map(|id| PinInfo { label: s.model_label(&id).into(), on: s.two_shares(&id), key: id.into() }).collect()
+}
+
+/// The card is this PC's alone until sharing goes on: the other PC's answer stops, and its model is unloaded.
+fn pause_sharing(a: &mut App, on: bool) {
+    a.settings.two_paused = on;
+    a.settings.save(&a.paths.settings);
+    log(&format!("multi-device sharing: {}", if on { "paused" } else { "going on" }));
+    if let Some(h) = gateway::hub() {
+        h.set_settings(&a.settings);
+        if on {
+            h.free_from_guest();
+        }
+    }
+    toast(a, if on { "Paused: the other PC can't use your card" } else { "The other PC can use your card again" });
+    refresh(a);
+}
+
+/// Have Tailscale pass the multi-device sharing port on while it's needed, and not a moment longer.
+fn sync_two(a: &mut App) {
+    let want = (a.settings.two_tailnet && gateway::hub().is_some_and(|h| h.two_listens()) && share::tailscale_exe().is_some()).then_some(a.settings.two_port);
+    let had = a.settings.two_served;
+    if want == had || a.two_busy || a.two_failed.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+        return;
+    }
+    a.two_busy = true;
+    std::thread::spawn(move || {
+        let r = had.map_or(Ok(()), share::pass_off).and_then(|_| want.map_or(Ok(()), share::pass_on));
+        later(move |a| {
+            a.two_busy = false;
+            match r {
+                Ok(()) => {
+                    log(&format!("multi-device sharing: Tailscale {}", if want.is_some() { "passes the port on" } else { "no longer passes the port on" }));
+                    a.settings.two_served = want;
+                    a.settings.save(&a.paths.settings);
+                    a.two_failed = None;
+                }
+                Err(e) => {
+                    log(&format!("multi-device sharing: Tailscale: {e}"));
+                    a.two_failed = Some(Instant::now());
+                }
+            }
+        });
+    });
+}
+
 /// The bottom buttons, the choices in Settings › Panel, and which actions the ☰ menu still needs.
 fn set_buttons(b: &Bridge, s: &Settings) {
     let label = |k: &str| -> String { BUTTON_KEYS.iter().find(|(key, _)| *key == k).map(|(_, l)| l.to_string()).unwrap_or_else(|| k.to_string()) };
@@ -1385,11 +1633,11 @@ fn set_buttons(b: &Bridge, s: &Settings) {
     }
 }
 
-/// Every model the tray can run: Strata's presets, then the llama.cpp GGUFs (the one in use first if Strata no longer lists it).
+/// Every model the tray can run: Strata's presets, then the llama.cpp GGUFs and the Basalt models (the one in use first if Strata no longer lists it).
 fn model_rows(a: &App) -> Vec<ModelInfo> {
     let s = &a.settings;
     let est = text_models(a);
-    let row = |id: &str, detail: String, llama: bool, ctx: u32, moe: bool, path: String, vram_est: String| ModelInfo {
+    let row = |id: &str, detail: String, ctx: u32, moe: bool, path: String, vram_est: String| ModelInfo {
         kind: "text".into(),
         external: false,
         start_file: "".into(),
@@ -1408,18 +1656,20 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
         ctx_choices: ModelRc::default(),
         setups: ModelRc::default(),
         max_ctx: 0,
+        mem_base: 0.0, kv_full: 0.0, kv_swa: 0.0, kv_window: 0, layer_gb: 0.0, app_ctx: "".into(),
         default_ctx: 0,
         layers: 0,
         moe_layers: 0,
         moe_suggest: -1,
-        group: if llama { "llama.cpp".into() } else { "Strata".into() },
+        group: Engine::of(id).name().into(),
         pinned: s.pinned_models.iter().any(|p| p == id),
         name: id.into(),
         label: s.model_label(id).into(),
         custom: s.model_names.get(id).is_some_and(|n| !n.trim().is_empty()),
         detail: detail.into(),
         hidden: s.hidden_models.iter().any(|h| h == id),
-        llama,
+        llama: Engine::of(id) == Engine::Llama,
+        basalt: Default::default(),
         ctx: ctx as i32,
         moe,
         path: path.into(),
@@ -1432,12 +1682,17 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
         .map(|p| {
             let ctx = s.model_ctx.get(&p.name).copied().or(p.ctx).unwrap_or(0);
             let cache = strata_cache_gb(&p.name, ctx).map(|g| format!("~{g:.1} GB")).unwrap_or_default();
-            let mut r = row(&p.name, format!("Strata · {}{}", p.detail, k(ctx)), false, ctx, false, String::new(), cache);
+            let mut r = row(&p.name, format!("Strata · {}{}", p.detail, k(ctx)), ctx, false, String::new(), cache);
             r.short = [ctx_label_or(ctx), "Strata".into(), p.detail.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ").into();
             r.mem_tip = strata_cost(&p.name, ctx).unwrap_or_default().into();
             r.need = strata_need(&p.name, ctx).map(need_text).unwrap_or_default().into();
             let max = strata_model(&p.name).and_then(|(f, _)| gguf::layout_cached(&f)).map(|l| l.max_ctx).unwrap_or(0);
             r.max_ctx = max.min(i32::MAX as u64) as i32;
+            if let (Some((file, kv)), Some((model, table))) = (strata_model(&p.name), strata_sizes(&p.name)) {
+                if let Some(l) = gguf::layout_cached(&file) {
+                    ctx_costs(&mut r, model + table, &l, kv);
+                }
+            }
             r.default_ctx = if max > 0 { max.min(STRATA_DEFAULT_CTX) as i32 } else { STRATA_DEFAULT_CTX as i32 };
             r.ctx_choices = ModelRc::new(VecModel::from(ctx_choices(max, ctx, |c| strata_cache_gb(&p.name, c))));
             r
@@ -1459,7 +1714,7 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
         };
         let detail = format!("llama.cpp{}{moe}{from}", k(m.ctx));
         let vram_est = format!("~{:.1} GB", llama_vram_est(m, m.ctx));
-        let mut r = row(&id, detail, true, m.ctx, m.cpu_moe, m.gguf.display().to_string(), vram_est);
+        let mut r = row(&id, detail, m.ctx, m.cpu_moe, m.gguf.display().to_string(), vram_est);
         let experts = match (m.cpu_moe, m.cpu_moe_layers) {
             (false, _) => String::new(),
             (true, 0) => "experts in RAM".into(),
@@ -1470,6 +1725,12 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
         r.need = llama_need(m).map(need_text).unwrap_or_default().into();
         let max = gguf::layout_cached(&m.gguf).map(|l| l.max_ctx).unwrap_or(0);
         r.max_ctx = max.min(i32::MAX as u64) as i32;
+        if let (Some(l), Some((_, kv, _, _)), Some(all)) = (gguf::layout_cached(&m.gguf), llama_vram_parts(m, m.ctx), llama_vram_at(m, m.ctx)) {
+            // (its type and the share of layers on the GPU are in `kv` already)
+            let plain = gib(l.kv_bytes(m.ctx));
+            ctx_costs(&mut r, all - kv, &l, if plain > 0.0 { kv / plain } else { 1.0 });
+            r.layer_gb = (gib(l.expert_bytes.iter().sum()) / l.layers.max(1) as f64) as f32;
+        }
         r.default_ctx = r.max_ctx; // llama-server with no -c: what the model was trained for
         r.ctx_choices = ModelRc::new(VecModel::from(ctx_choices(max, m.ctx, |c| llama_vram_at(m, c))));
         r.group = folder_group(a, &m.source).into();
@@ -1484,21 +1745,62 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
             r.senses_ram = m.senses_in_ram();
             r.senses_title = if hears { "Pictures and sound" } else { "Pictures" }.into();
             r.senses_note = match files::len(&file) {
-                Some(b) if on => format!("Takes about {:.1} GB{}. Off: it only reads text.", gib(b), if r.senses_ram { " of RAM" } else { "" }),
-                Some(b) => format!("Off: it only reads text, and saves about {:.1} GB.", gib(b)),
+                Some(b) if on => format!("Takes about {:.1} GB{}", gib(b), if r.senses_ram { " of RAM" } else { "" }),
+                Some(b) => format!("Off, which saves about {:.1} GB", gib(b)),
                 None => format!("Its file is missing: {}", file.display()),
             }
             .into();
         }
         r
     }));
+    rows.extend(s.basalt_shown().map(|m| {
+        let id = format!("{BASALT_PREFIX}{}", m.name);
+        let f = basalt::facts(&m.file);
+        let mut r = row(&id, format!("Basalt{}", k(m.ctx)), m.ctx, false, m.file.display().to_string(), String::new());
+        r.short = [ctx_label_or(m.ctx), "Basalt".into()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ").into();
+        r.basalt.on = true;
+        r.basalt.compact = m.kv == "compact";
+        r.basalt.other_kv = if matches!(m.kv.as_str(), "" | "compact") { "".into() } else { m.kv.as_str().into() };
+        r.basalt.drafter = m.drafter.as_str().into();
+        if let Some(f) = f {
+            let kv = |c: u32| gib(f.layout.kv_bytes(c)) * basalt::kv_share(&m.kv);
+            let known = f.layout.kv_full_per_token > 0;
+            r.need = basalt_need(m, &f).map(need_text).unwrap_or_default().into();
+            r.max_ctx = f.layout.max_ctx.min(i32::MAX as u64) as i32;
+            r.default_ctx = 8192; // Basalt with no max-context
+            if known {
+                ctx_costs(&mut r, gib(f.model + if m.vision { f.vision } else { 0 }), &f.layout, basalt::kv_share(&m.kv));
+                r.vram_est = format!("~{:.1} GB", kv(m.ctx)).into();
+            }
+            r.ctx_choices = ModelRc::new(VecModel::from(ctx_choices(f.layout.max_ctx, m.ctx, |c| known.then(|| kv(c)))));
+            if f.drafters.len() > 1 {
+                let names = [("", "Automatic"), ("dmtp", "Both"), ("dflash2", "DFlash 2"), ("mtp", "MTP")];
+                r.basalt.drafters = ModelRc::new(VecModel::from(names.iter().filter(|(d, _)| d.is_empty() || f.drafters.contains(d))
+                    .map(|(d, n)| Choice { key: (*d).into(), label: (*n).into() }).collect::<Vec<_>>()));
+            }
+            if f.vision > 0 {
+                r.senses = if m.vision { 1 } else { 2 };
+                r.senses_title = "Pictures".into();
+                r.senses_note = if m.vision { format!("Takes about {:.1} GB", gib(f.vision)) } else { format!("Off, which saves about {:.1} GB", gib(f.vision)) }.into();
+            }
+        }
+        r
+    }));
     if !a.paths.preset.is_empty() && !rows.iter().any(|m| m.name.as_str() == a.paths.preset) {
         let ctx = s.model_ctx.get(&a.paths.preset).copied().unwrap_or(0);
-        rows.insert(0, row(&a.paths.preset, "Strata".into(), false, ctx, false, String::new(), String::new()));
+        rows.insert(0, row(&a.paths.preset, a.paths.engine().name().into(), ctx, false, String::new(), String::new()));
     }
     let best = rows.iter().filter_map(|r| s.speed_tests.get(r.name.as_str())).map(|t| t.tok_s).fold(1.0, f64::max);
     for r in &mut rows {
         let id = r.name.to_string();
+        if let Some((_, c, app)) = a.app_ctx.as_ref().filter(|c| c.0 == id) {
+            r.app_ctx = format!("{app} has it running with {} for now", ctx_label(*c)).into();
+            r.detail = format!("{} · now {} for {app}", r.detail, ctx_label(*c)).into();
+        }
+        if s.is_default(&id) {
+            r.short = ["Default", r.short.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ").into();
+            r.detail = format!("Default · {}", r.detail).into();
+        }
         r.testing = a.op == Some(Op::Test) && a.testing == id;
         let can = abilities(s, &id);
         (r.sees, r.hears, r.tools, r.thinks) = (can.sees, can.hears, can.tools, can.thinks);
@@ -1534,6 +1836,31 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
     rows
 }
 
+/// The lists' order (`model_sort`): names from A, the rest from the largest; "-" turns it around. What isn't known
+/// goes last either way.
+fn sort_models(rows: &mut [ModelInfo], s: &Settings) {
+    let back = s.model_sort.starts_with('-');
+    let num = |m: &ModelInfo| -> f64 {
+        match s.model_sort.trim_start_matches('-') {
+            "size" => m.mem_base as f64,
+            "context" => (if m.ctx > 0 { m.ctx } else { m.default_ctx }) as f64,
+            _ => s.speed_tests.get(m.name.as_str()).map(|t| t.tok_s).unwrap_or(0.0),
+        }
+    };
+    match s.model_sort.trim_start_matches('-') {
+        "name" => rows.sort_by(|a, b| {
+            let o = a.label.to_lowercase().cmp(&b.label.to_lowercase());
+            if back { o.reverse() } else { o }
+        }),
+        "size" | "context" | "speed" => rows.sort_by(|a, b| {
+            let (x, y) = (num(a), num(b));
+            let o = y.total_cmp(&x);
+            (x <= 0.0).cmp(&(y <= 0.0)).then(if back { o.reverse() } else { o })
+        }),
+        _ => {}
+    }
+}
+
 /// "128K · 29 GPU layers · 26 expert layers in RAM".
 fn setup_detail(x: &setups::Setup, layers: i32) -> String {
     let mut t = if x.ctx > 0 { ctx_label(x.ctx) } else { "its own context".to_string() };
@@ -1547,6 +1874,19 @@ fn setup_detail(x: &setups::Setup, layers: i32) -> String {
     t
 }
 
+/// `basalt::lacks`, looked up again every half a minute at most: this runs on each refresh.
+fn basalt_lacks(dir: &std::path::Path) -> &'static str {
+    type Seen = Option<(PathBuf, Instant, &'static str)>;
+    static SEEN: Mutex<Seen> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, l)) = seen.as_ref().filter(|(d, t, _)| d == dir && t.elapsed() < Duration::from_secs(30)) {
+        return l;
+    }
+    let l = basalt::lacks(dir).unwrap_or("");
+    *seen = Some((dir.to_path_buf(), Instant::now(), l));
+    l
+}
+
 /// The folders models sit in when the user hasn't moved them: Strata, llama.cpp, and the model folders they came from.
 fn menu_homes(a: &App) -> Vec<String> {
     let mut h = vec!["Strata".to_string()];
@@ -1556,6 +1896,9 @@ fn menu_homes(a: &App) -> Vec<String> {
             h.push(g);
         }
     }
+    if a.settings.basalt_shown().next().is_some() {
+        h.push(Engine::Basalt.name().into());
+    }
     h
 }
 
@@ -1563,7 +1906,7 @@ fn menu_homes(a: &App) -> Vec<String> {
 fn menu_home(a: &App, id: &str) -> String {
     match id.strip_prefix(LLAMA_PREFIX) {
         Some(name) => a.settings.llama_models.iter().find(|m| m.name == name).map(|m| folder_group(a, &m.source)).unwrap_or_else(|| "llama.cpp".into()),
-        None => "Strata".into(),
+        None => Engine::of(id).name().into(),
     }
 }
 
@@ -1646,7 +1989,7 @@ fn menu_folders_edit(a: &mut App, kind: &str, value: &str) {
         }
         "folder-delete" => {
             if menu_homes(a).iter().any(|h| h == value) {
-                return; // Strata, llama.cpp and model folders stay
+                return; // Strata, llama.cpp, Basalt and model folders stay
             }
             a.settings.menu_folder_of.retain(|_, f| f != value);
             order.retain(|f| f != value);
@@ -1718,20 +2061,87 @@ fn reload_packs(a: &mut App) {
     refresh(a);
 }
 
-/// The gateway, and what only this setup has with it (private/).
 fn start_gateway(settings: Settings, logs: PathBuf) {
-    #[cfg(feature = "private")]
-    let file = logs.with_file_name("private-modules.json");
-    #[allow(unused_variables)]
-    let hub = gateway::start(settings, logs, |cmd| later(move |a| text_cmd(a, cmd)));
-    #[cfg(feature = "private")]
-    gateway::app_pages::start(hub, file);
+    gateway::start(settings, logs, |cmd| later(move |a| text_cmd(a, cmd)));
+}
+
+/// Have the add-ons run that are on (each only as it was approved).
+fn sync_addons(a: &mut App) {
+    let on = |x: &addons::Addon| a.settings.addons.get(&x.id).filter(|g| g.on && x.error.is_none()).map(|g| g.hash.clone());
+    let list = a.addons.iter().filter_map(|x| Some((x.clone(), on(x)?))).collect();
+    addons::want(&a.paths.settings, list);
+}
+
+/// Settings › Extensions › Add-ons: each one, and its own switches under it.
+fn addon_rows(a: &App) -> Vec<AddonRow> {
+    let mut out = vec![];
+    for x in &a.addons {
+        let on = a.settings.addons.get(&x.id).is_some_and(|g| g.on);
+        let (says, rows) = if on { addons::look(&x.id) } else { Default::default() };
+        let asks = a.addon_ask.as_deref() == Some(&x.id);
+        let body = match &x.error {
+            Some(e) => e.clone(),
+            None if asks => format!("Turn it on? It runs {} as you, from {}: like any program you start, it can read your files and use the network. Only turn on add-ons you trust.", x.run_line(), x.dir.display()),
+            None => [x.description.as_str(), says.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n"),
+        };
+        out.push(AddonRow { addon: x.id.as_str().into(), key: "".into(), title: x.title().into(), body: body.into(), on: on || asks, asks, broken: x.error.is_some(), link: "".into() });
+        for r in rows {
+            out.push(AddonRow { addon: x.id.as_str().into(), key: r.key.into(), title: r.title.into(), body: r.text.into(), on: r.on, asks: false, broken: false, link: r.link.into() });
+        }
+    }
+    out
+}
+
+/// Settings › Extensions › CPU temperature: Get, its answer (yes / no), and Remove.
+fn cpu_temperature(a: &mut App, what: &str) {
+    let get = match what {
+        "yes" => true,
+        "remove" => false,
+        _ => {
+            tempget::ask(what == "ask");
+            return refresh(a);
+        }
+    };
+    let window = a.full.as_ref().map(|w| hwnd_of(w)).unwrap_or_else(|| hwnd_of(&a.ui));
+    tempget::go(get, window, || later(refresh), move |ok| later(move |a| {
+        if ok {
+            a.settings.set_ext("cputemp", get);
+            a.settings.save(&a.paths.settings);
+            tempget::ON.store(get, Ordering::Relaxed);
+            kick(a);
+        }
+        refresh(a);
+    }));
+    refresh(a);
+}
+
+/// The user said yes: remember what its files are now, and start it.
+fn addon_on(a: &mut App, id: &str) {
+    a.addon_ask = None;
+    let Some(dir) = a.addons.iter().find(|x| x.id == id && x.error.is_none()).map(|x| x.dir.clone()) else { return };
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let r = addons::fingerprint(&dir);
+        later(move |a| {
+            match r {
+                Ok(hash) => {
+                    log(&format!("add-on {id}: on"));
+                    a.settings.addons.insert(id, addons::Grant { on: true, hash });
+                    a.settings.save(&a.paths.settings);
+                    sync_addons(a);
+                }
+                Err(e) => toast(a, &format!("That add-on couldn't be turned on: {e}")),
+            }
+            refresh(a);
+        });
+    });
 }
 
 /// Start or stop what the modules need: the gateway (and the servers it runs), sharing,
 /// and the poller's NVIDIA hotspot reader.
 fn apply_extensions(a: &mut App) {
     a.hotspot_on.store(a.settings.ext("hotspot"), Ordering::Relaxed);
+    tempget::ON.store(a.settings.ext("cputemp"), Ordering::Relaxed);
     if a.settings.ext("gateway") && !a.halted {
         let logs = a.paths.log_dir.clone();
         start_gateway(a.settings.clone(), logs);
@@ -1854,6 +2264,61 @@ fn keep_on_top(a: &mut App) {
     }
 }
 
+/// The context the text model runs with, or is being started with (0: it's off, or it can't be told).
+fn running_ctx(a: &App) -> u32 {
+    if a.op.is_some() {
+        return a.run_ctx;
+    }
+    if a.server == Server::Down {
+        return 0;
+    }
+    a.sample.metrics.as_ref().filter(|_| a.server == Server::Ready).and_then(|m| m.max_context).map(|c| c as u32).filter(|c| *c > 0).unwrap_or(a.run_ctx)
+}
+
+/// The context the user has a text model at (0: Strata's own).
+fn set_ctx(a: &App, id: &str) -> u32 {
+    match Engine::of(id).ends() {
+        true => Own::find(id, &a.settings).map_or(0, |m| m.ctx()),
+        false => a.settings.model_ctx.get(id).copied().or_else(|| a.presets.iter().find(|p| p.name == id).and_then(|p| p.ctx)).unwrap_or(0),
+    }
+}
+
+/// An app wants a text model with this context: start it so. The user's setting stays as it is, and is used again once
+/// the model was unloaded.
+fn context_for(a: &mut App, id: &str, ctx: u32, app: &str) {
+    if a.op.is_some() {
+        return;
+    }
+    let set = set_ctx(a, id);
+    log(&format!("{id} runs with a context of {ctx} for {app} (set to {set})"));
+    if Engine::of(id) == Engine::Strata {
+        // Strata keeps the last context with the preset: the user's has to be passed at the next start
+        a.ctx_touched.insert(id.to_string());
+        a.settings.model_ctx.entry(id.to_string()).or_insert(if set > 0 { set } else { STRATA_DEFAULT_CTX as u32 });
+        a.settings.save(&a.paths.settings);
+    }
+    a.quiet = true;
+    let want = (ctx != set).then(|| (id.to_string(), ctx, app.to_string()));
+    if a.paths.preset != id {
+        switch_model(a, id, want);
+        if a.op.is_none() {
+            begin(a, Op::Start);
+        }
+    } else {
+        a.app_ctx = want;
+        begin(a, if a.server == Server::Down { Op::Start } else { Op::Restart });
+    }
+}
+
+/// The model an app had running with its own context was unloaded: the next start has the user's again. Strata's server
+/// is still up with the app's, so it starts again now, unloaded.
+fn app_ctx_over(a: &mut App) {
+    if a.app_ctx.take().is_some() && a.paths.own.is_none() && a.server != Server::Down && a.op.is_none() {
+        a.quiet = true;
+        begin(a, if a.settings.load_on_start { Op::Stop } else { Op::Restart });
+    }
+}
+
 /// Tell the gateway which text model is current, how it's doing, and every text model with its estimate.
 fn push_gateway(a: &App) {
     let Some(h) = gateway::hub() else { return };
@@ -1862,9 +2327,13 @@ fn push_gateway(a: &App) {
     h.set_text(gateway::TextState {
         current: a.paths.preset.clone(),
         port: a.paths.port,
-        llama: a.paths.llama.is_some(),
+        engine: a.paths.engine(),
         health: a.polled.then_some(a.server),
         busy: a.op.is_some(),
+        failed: a.error.as_ref().map(|(_, text)| gateway::without_folders(text)).unwrap_or_default(),
+        used: a.text_used,
+        ctx: running_ctx(a),
+        naps: a.settings.stays(&a.paths.preset) && a.paths.own.is_none() && strata::idle_unload_min(&a.paths.launch_cfg) > 0,
         models: text_models(a),
     });
     h.set_ollama(a.settings.as_ollama());
@@ -2078,7 +2547,26 @@ const CTX_STEPS: [u32; 10] = [8192, 16384, 24576, 32768, 49152, 65536, 131072, 2
 
 /// "24K", "1M".
 fn ctx_label(c: u32) -> String {
-    if c >= 1 << 20 && c % (1 << 20) == 0 { format!("{}M", c >> 20) } else { format!("{}K", (c as f64 / 1024.0).round()) }
+    ctxscale::name(c)
+}
+
+/// What the context slider asks while it moves.
+fn wire_ctx(b: &Bridge) {
+    b.on_ctx_stops(|max| ctxscale::stops(max.max(0) as u32).len() as i32);
+    b.on_ctx_stop(|i, max| ctxscale::stop(i, max.max(0) as u32).min(i32::MAX as u32) as i32);
+    b.on_ctx_place(|ctx, max| ctxscale::place(ctx.max(0) as u32, max.max(0) as u32));
+    b.on_ctx_name(|c| ctxscale::name(c.max(0) as u32).into());
+    b.on_ctx_exact(|c| ctxscale::exact(c.max(0) as u32).into());
+    b.on_gb(|g| format!("{g:.1}").into());
+}
+
+/// For the slider: what a model takes without its context (GiB), and what 1K of context adds: of the layers that keep
+/// all of it, and of the sliding-window ones, up to their window.
+fn ctx_costs(r: &mut ModelInfo, base: f64, l: &gguf::Layout, factor: f64) {
+    r.mem_base = base as f32;
+    r.kv_full = (gib(l.kv_full_per_token * 1024) * factor) as f32;
+    r.kv_swa = (gib(l.kv_swa_per_token * 1024) * factor) as f32;
+    r.kv_window = l.swa_window.min(i32::MAX as u32) as i32;
 }
 
 /// A model's context choices: the usual sizes up to what it was trained for (`max`; unknown: up to 128K), the one
@@ -2134,6 +2622,21 @@ fn llama_estimate(m: &config::LlamaModel) -> Option<(f64, f64)> {
     Some((vram, gib(l.embd_bytes + ram_exp + mmproj_bytes(m).1) + 0.5))
 }
 
+/// What a llama.cpp model takes on the card at any context, as it's set up now.
+fn llama_ctx_cost(m: &config::LlamaModel) -> Option<gateway::CtxCost> {
+    let l = gguf::layout_cached(&m.gguf)?;
+    let (_, kv, _, _) = llama_vram_parts(m, m.ctx)?;
+    let plain = gib(l.kv_bytes(m.ctx));
+    let f = if plain > 0.0 { kv / plain } else { 1.0 };
+    Some(gateway::CtxCost {
+        base: llama_vram_at(m, m.ctx)? - kv,
+        full: gib(l.kv_full_per_token * 1024) * f,
+        swa: gib(l.kv_swa_per_token * 1024) * f,
+        window: l.swa_window,
+        max: l.max_ctx.min(u32::MAX as u64) as u32,
+    })
+}
+
 fn text_models(a: &App) -> Vec<gateway::TextModel> {
     let s = &a.settings;
     let mut out: Vec<gateway::TextModel> = vec![];
@@ -2152,12 +2655,14 @@ fn text_models(a: &App) -> Vec<gateway::TextModel> {
             backend: "strata".into(),
             ctx,
             aliases: strata_model_name(id).into_iter().collect(),
+            // (it fits itself into VRAM and RAM: only the most it was made for counts)
+            cost: gateway::CtxCost { max: strata_model(id).and_then(|(f, _)| gguf::layout_cached(&f)).map_or(0, |l| l.max_ctx.min(u32::MAX as u64) as u32), ..Default::default() },
         });
     };
     for p in &a.presets {
         strata(&p.name);
     }
-    if !a.paths.preset.starts_with(LLAMA_PREFIX) {
+    if Engine::of(&a.paths.preset) == Engine::Strata {
         strata(&a.paths.preset.clone());
     }
     for m in s.llama_shown() {
@@ -2182,9 +2687,38 @@ fn text_models(a: &App) -> Vec<gateway::TextModel> {
             ctx: m.ctx,
             // llama-server answers to its file name too
             aliases: [m.gguf.file_name(), m.gguf.file_stem()].into_iter().flatten().map(|n| n.to_string_lossy().into_owned()).collect(),
+            cost: llama_ctx_cost(m).unwrap_or_default(),
+        });
+    }
+    for m in s.basalt_shown() {
+        let id = format!("{BASALT_PREFIX}{}", m.name);
+        let f = basalt::facts(&m.file);
+        // like Strata it fills the card, and keeps in RAM what fits there
+        let (vram, ram) = f.as_ref().and_then(|f| basalt_need(m, f)).unwrap_or((STRATA_VRAM, 16.0));
+        out.push(gateway::TextModel {
+            label: s.model_label(&id),
+            large: s.large.get(&id).copied().unwrap_or(vram > 8.0 || ram > 10.0),
+            id,
+            vram,
+            ram: ram.min(16.0),
+            ram_all: ram,
+            backend: Engine::Basalt.key().into(),
+            ctx: m.ctx,
+            // its file's name, as with llama.cpp
+            aliases: [m.file.file_name(), m.file.file_stem()].into_iter().flatten().map(|n| n.to_string_lossy().into_owned()).collect(),
+            cost: gateway::CtxCost { max: f.map_or(0, |f| f.layout.max_ctx.min(u32::MAX as u64) as u32), ..Default::default() },
         });
     }
     out
+}
+
+/// (VRAM, RAM) a Basalt model takes in all: it fills the card, the rest is in RAM (or read from the drive as it goes,
+/// when there's too little). None when its file doesn't say.
+fn basalt_need(m: &config::BasaltModel, f: &basalt::Facts) -> Option<(f64, f64)> {
+    let all = gib(f.model + if m.vision { f.vision } else { 0 } + f.layout.kv_bytes(m.ctx.min(16384)));
+    let vram = all.min(STRATA_VRAM);
+    // only experts can be elsewhere
+    (f.model > 0).then(|| (vram, (all - vram).min(gib(f.experts))))
 }
 
 /// The gateway's requests for the text model: start it, switch to another, unload it.
@@ -2195,7 +2729,9 @@ fn text_cmd(a: &mut App, cmd: gateway::TextCmd) {
                 begin(a, Op::Start);
             }
         }
-        gateway::TextCmd::Switch(id) => switch_model(a, &id),
+        gateway::TextCmd::Switch(id) => switch_model(a, &id, None),
+        gateway::TextCmd::Context(id, ctx, app) => context_for(a, &id, ctx, &app),
+        gateway::TextCmd::Rest(id) => rest_text(a, &id),
         gateway::TextCmd::Unload => {
             if a.op.is_none() && a.server != Server::Down {
                 begin(a, Op::Unload);
@@ -2203,6 +2739,53 @@ fn text_cmd(a: &mut App, cmd: gateway::TextCmd) {
         }
     }
     push_gateway(a);
+}
+
+/// One step towards how the default model waits while no other is used; the gateway's regular check asks for the next.
+fn rest_text(a: &mut App, id: &str) {
+    if a.op.is_some() || !a.settings.is_default(id) {
+        return;
+    }
+    let rest = a.settings.rest(id);
+    a.quiet = true;
+    if rest == Rest::Offline && a.server != Server::Down {
+        begin(a, Op::Stop);
+    } else if a.paths.preset != id {
+        switch_model(a, id, None);
+    } else if rest == Rest::Ready && a.server == Server::Unloaded {
+        begin(a, Op::Restart);
+    } else {
+        a.quiet = false;
+        if rest == Rest::Standby && a.server == Server::Down {
+            stand_by(a, id);
+        }
+    }
+}
+
+/// The default model's server, started in the background: that can take minutes (Strata checks its files, or updates
+/// itself), and no other model should have to wait for it.
+fn stand_by(a: &mut App, id: &str) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    a.run_ctx = a.settings.model_ctx.get(id).copied().unwrap_or_else(|| preset_ctx(a, id));
+    let mut more = strata_idle(a, id);
+    more.extend(["--port".to_string(), a.settings.strata_port.to_string()]);
+    if let Some(c) = a.settings.model_ctx.get(id) {
+        more.extend(["--context".to_string(), c.to_string()]);
+    }
+    let (cmd, cfg, port, logs, id) = (a.paths.strata.clone(), a.paths.launch_cfg.clone(), a.paths.port, a.paths.log_dir.clone(), id.to_string());
+    std::thread::spawn(move || {
+        log(&format!("{id}: its server starts in the background (standby)"));
+        let r = strata_start(&cmd, &cfg, &id, port, &more, &logs, true);
+        BUSY.store(false, Ordering::Relaxed);
+        if let Err((t, e)) = r {
+            log(&format!("{id}: not on standby, until a model is asked for: {t}: {e}"));
+            by_hand();
+        }
+        later(|a| kick(a));
+    });
 }
 
 /// Settings › Models' voice and image rows.
@@ -2260,6 +2843,7 @@ fn service_rows(a: &App) -> Vec<ModelInfo> {
                 detail: detail.into(),
                 hidden: false,
                 llama: false,
+                basalt: Default::default(),
                 ctx: 0,
                 moe: false,
                 path: if v.external { format!("http://127.0.0.1:{}", v.port) } else if installed { v.model.display().to_string() } else { format!("{} · {}", v.exe.display(), v.model.display()) }.into(),
@@ -2282,6 +2866,7 @@ fn service_rows(a: &App) -> Vec<ModelInfo> {
                 ctx_choices: ModelRc::default(),
         setups: ModelRc::default(),
                 max_ctx: 0,
+                mem_base: 0.0, kv_full: 0.0, kv_swa: 0.0, kv_window: 0, layer_gb: 0.0, app_ctx: "".into(),
                 default_ctx: 0,
                 layers: 0,
                 moe_layers: 0,
@@ -2380,6 +2965,9 @@ fn begin(a: &mut App, op: Op) {
         return;
     }
     log(&format!("begin {op:?}"));
+    if let Some(h) = gateway::hub().filter(|_| !matches!(op, Op::Stop | Op::Unload)) {
+        h.park(false);
+    }
     a.op = Some(op);
     a.error = None;
     if matches!(op, Op::Start | Op::Boot | Op::Restart | Op::Switch | Op::Stop) {
@@ -2397,65 +2985,45 @@ fn begin(a: &mut App, op: Op) {
         Some(old) if op == Op::Switch => old,
         _ => (preset.clone(), port),
     };
-    let lazy = !a.settings.load_on_start;
-    let llama_model = a.paths.llama.clone();
-    let llama_dir = a.settings.llama_dir.clone();
-    let mut idle: Vec<String> = match a.settings.idle_unload_min {
-        Some(m) => vec!["--set".into(), format!("idle-unload={}", m as u64 * 60)],
-        None => vec![],
-    };
-    if a.paths.llama.is_none() {
+    let lazy = starts_empty(a);
+    let keep_up = op == Op::Switch && a.paths.own.is_some() && a.settings.is_default(&stop_preset) && a.settings.rest(&stop_preset) == Rest::Standby;
+    let app_ctx = a.app_ctx.as_ref().filter(|c| c.0 == preset).map(|c| c.1);
+    let own = a.paths.own.clone().map(|m| match app_ctx { Some(c) => m.with_ctx(c), None => m });
+    let tools = test_tools(&a.paths, &a.settings);
+    let mut idle = strata_idle(a, &preset);
+    if a.paths.own.is_none() {
         idle.extend(["--port".to_string(), a.settings.strata_port.to_string()]);
     }
     // a context picked in Settings › Models (Strata keeps it with the preset from then on)
     let known = a.presets.iter().find(|p| p.name == preset).and_then(|p| p.ctx);
-    if let Some(c) = a.settings.model_ctx.get(&preset).filter(|c| Some(**c) != known) {
+    let picked = app_ctx.or(a.settings.model_ctx.get(&preset).copied());
+    if matches!(op, Op::Start | Op::Boot | Op::Restart | Op::Switch | Op::Load) {
+        a.run_ctx = own.as_ref().map(|m| m.ctx()).or(picked).or(known).unwrap_or(0);
+    }
+    if let Some(c) = picked.filter(|c| Some(*c) != known || a.ctx_touched.contains(&preset)) {
         idle.extend(["--context".to_string(), c.to_string()]); // tokens: a custom size isn't always whole K
     }
     std::thread::spawn(move || {
-        let launch = || -> Result<(), (String, String)> {
-            if strata::health(port) != Server::Down {
-                return Ok(());
-            }
-            let mut args = vec!["launch", "--preset", preset.as_str(), "--no-tui"];
-            args.extend(idle.iter().map(String::as_str));
-            let (ok, last) = strata::run(&strata_cmd, &args, &log_dir, "start");
-            if ok || strata::health(port) != Server::Down { Ok(()) } else { Err(("The model didn't start".into(), last)) }
-        };
-        let start = || -> Result<(), (String, String)> {
-            if !lazy || strata::health(port) != Server::Down {
-                return launch();
-            }
-            // Strata's own "start without loading the model" setting, switched on for this one start and then put back.
-            match strata::set_config_key(&launch_cfg, "lazy_load", Some(serde_json::Value::Bool(true))) {
-                Ok(prev) => {
-                    let r = launch();
-                    if let Err(e) = strata::set_config_key(&launch_cfg, "lazy_load", prev) {
-                        log(&format!("couldn't restore lazy_load: {e}"));
-                    }
-                    r
-                }
-                Err(e) => {
-                    log(&format!("lazy start unavailable ({e}): starting, then unloading"));
-                    launch()?;
-                    strata::unload(port).map_err(|e| ("Couldn't unload".into(), e))
-                }
-            }
-        };
+        let start = || strata_start(&strata_cmd, &launch_cfg, &preset, port, &idle, &log_dir, lazy);
         let stop = || -> Result<(), (String, String)> {
-            if let Some(name) = stop_preset.strip_prefix(LLAMA_PREFIX) {
-                return llama::stop(&log_dir, name, stop_port).map_err(|e| ("Couldn't stop llama-server".into(), e));
+            let engine = Engine::of(&stop_preset);
+            if engine.ends() {
+                return engine::stop(engine, plain(&stop_preset), stop_port, &log_dir).map_err(|e| (format!("Couldn't stop {}", engine.name()), e));
+            }
+            // the default model on standby keeps its server while another engine has the card: starting it takes a while
+            if keep_up && strata::unload(stop_port).is_ok() {
+                return Ok(());
             }
             let (ok, last) = strata::run(&strata_cmd, &["launch", "--stop", "--preset", stop_preset.as_str()], &log_dir, "stop");
             if ok || strata::health(stop_port) == Server::Down { Ok(()) } else { Err(("Couldn't stop the model".into(), last)) }
         };
-        if let Some(m) = &llama_model {
-            let up = || llama::start(&llama_dir, m, &log_dir).map_err(|e| (format!("{} didn't start", m.name), e));
-            let down = || llama::stop(&log_dir, &m.name, m.port).map_err(|e| ("Couldn't stop llama-server".into(), e));
+        if let Some(m) = &own {
+            let up = || m.start(&tools).map_err(|e| (format!("{} didn't start", m.name()), e));
+            let down = || m.stop(&log_dir).map_err(|e| (format!("Couldn't stop {}", m.engine().name()), e));
             let result = match op {
-                // at sign-in with "start unloaded", a llama.cpp model isn't started at all: it has no unloaded state
+                // at sign-in with "start unloaded", a model of llama.cpp or Basalt isn't started at all: it has no unloaded state here
                 Op::Boot if lazy => Ok(()),
-                Op::Start | Op::Boot | Op::Load => if llama::health(m.port) == Server::Down { up() } else { Ok(()) },
+                Op::Start | Op::Boot | Op::Load => if m.health() == Server::Down { up() } else { Ok(()) },
                 Op::Stop | Op::Unload => down(),
                 Op::Restart => down().and_then(|_| up()),
                 Op::Switch => stop().and_then(|_| up()),
@@ -2483,6 +3051,9 @@ fn abilities(s: &Settings, id: &str) -> gguf::Abilities {
         let eyes = m.args.iter().position(|a| a == "--mmproj" || a == "-mm").and_then(|i| m.args.get(i + 1)).map(PathBuf::from);
         return gguf::abilities(&m.gguf, eyes.as_deref()).unwrap_or_default();
     }
+    if let Some(Own::Basalt(m)) = Own::find(id, s) {
+        return basalt::facts(&m.file).map(|f| gguf::Abilities { sees: m.vision && f.vision > 0, ..f.can() }).unwrap_or_default();
+    }
     // Strata's presets take tools and an effort; its launch file says whether pictures are on
     let sees = strata_launch(id).is_some_and(|v| {
         v["vision"].as_object().is_some_and(|o| !o.is_empty()) || v["args"].as_array().is_some_and(|a| a.iter().any(|x| x == "--vision"))
@@ -2492,19 +3063,20 @@ fn abilities(s: &Settings, id: &str) -> gguf::Abilities {
 
 /// A text model as the speed test starts it.
 fn test_model(a: &App, id: &str) -> Option<speedtest::Model> {
-    if let Some(name) = id.strip_prefix(LLAMA_PREFIX) {
-        return a.settings.llama_models.iter().find(|m| m.name == name).cloned().map(speedtest::Model::Llama);
+    if Engine::of(id).ends() {
+        return Own::find(id, &a.settings).map(speedtest::Model::Own);
     }
     let launch = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(format!(r"Strata\launch\{id}.json"));
     Some(speedtest::Model::Strata { name: id.into(), port: a.settings.strata_port, launch })
 }
 
-fn test_tools(p: &Paths, s: &Settings) -> speedtest::Tools {
-    speedtest::Tools { strata: p.strata.clone(), llama_dir: s.llama_dir.clone(), log_dir: p.log_dir.clone() }
+fn test_tools(p: &Paths, s: &Settings) -> engine::Tools {
+    let think = basalt::Think { effort: s.thinking.clone(), cap: s.thinking_cap };
+    engine::Tools { strata: p.strata.clone(), llama_dir: s.llama_dir.clone(), basalt_dir: s.basalt_dir.clone(), think, log_dir: p.log_dir.clone() }
 }
 
 fn test_setup(s: &Settings, id: &str) -> String {
-    id.strip_prefix(LLAMA_PREFIX).and_then(|n| s.llama_models.iter().find(|m| m.name == n)).map(speedtest::setup_of).unwrap_or_default()
+    Own::find(id, s).map(|m| speedtest::setup_of(&m)).unwrap_or_default()
 }
 
 /// A model's speed test, and whether its settings are still as they were then.
@@ -2687,25 +3259,90 @@ fn test_action(a: &mut App, what: &str, id: &str) {
     refresh(a);
 }
 
+/// Strata's own idle time, for a launch of this preset.
+fn strata_idle(a: &App, preset: &str) -> Vec<String> {
+    match a.settings.idle_min_of(preset) {
+        Some(m) => vec!["--set".into(), format!("idle-unload={}", m as u64 * 60)],
+        None => vec![],
+    }
+}
+
+/// Start Strata's server with this preset, without the model when `lazy`. One start at a time: a second one waits, and
+/// finds it up.
+fn strata_start(cmd: &std::path::Path, cfg: &std::path::Path, preset: &str, port: u16, more: &[String], logs: &std::path::Path, lazy: bool) -> Result<(), (String, String)> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if strata::health(port) != Server::Down {
+        // left up with another preset (the default model's, on standby)
+        let Some(other) = strata::models(port).iter().find_map(|m| preset_of(m)).filter(|p| p != preset) else { return Ok(()) };
+        strata::run(cmd, &["launch", "--stop", "--preset", &other], logs, "stop");
+    }
+    let launch = || -> Result<(), (String, String)> {
+        let mut args = vec!["launch", "--preset", preset, "--no-tui"];
+        args.extend(more.iter().map(String::as_str));
+        let (ok, last) = strata::run(cmd, &args, logs, "start");
+        if ok || strata::health(port) != Server::Down { Ok(()) } else { Err(("The model didn't start".into(), last)) }
+    };
+    if !lazy {
+        return launch();
+    }
+    // Strata's own "start without loading the model" setting, switched on for this one start and then put back.
+    match strata::set_config_key(cfg, "lazy_load", Some(serde_json::Value::Bool(true))) {
+        Ok(prev) => {
+            let r = launch();
+            if let Err(e) = strata::set_config_key(cfg, "lazy_load", prev) {
+                log(&format!("couldn't restore lazy_load: {e}"));
+            }
+            r
+        }
+        Err(e) => {
+            log(&format!("lazy start unavailable ({e}): starting, then unloading"));
+            launch()?;
+            strata::unload(port).map_err(|e| ("Couldn't unload".into(), e))
+        }
+    }
+}
+
+/// The preset whose model Strata calls this.
+fn preset_of(model: &str) -> Option<String> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Strata\launch");
+    std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".json")?.to_string()))
+        .find(|p| strata_model_name(p).as_deref() == Some(model))
+}
+
+/// Strata's server starts without the model, which loads with the first request.
+fn starts_empty(a: &App) -> bool {
+    !a.settings.load_on_start || (a.settings.is_default(&a.paths.preset) && !a.settings.stays(&a.paths.preset))
+}
+
+/// The user freed the card: the default model waits until a text model is asked for again.
+fn by_hand() {
+    if let Some(h) = gateway::hub() {
+        h.park(true);
+    }
+}
+
 fn finish(a: &mut App, op: Op, result: Result<(), (String, String)>) {
+    let quiet = std::mem::take(&mut a.quiet);
     log(&format!("finish {op:?}: {}", match &result { Ok(_) => "ok".to_string(), Err((t, e)) => format!("{t}: {e}") }));
     a.op = None;
-    let lazy = !a.settings.load_on_start;
+    let lazy = starts_empty(a);
     match result {
         Ok(()) => {
             a.server = match op {
                 Op::Stop => Server::Down,
-                Op::Unload if a.paths.llama.is_some() => Server::Down,
-                Op::Boot if a.paths.llama.is_some() && lazy => Server::Down,
-                _ if a.paths.llama.is_some() => Server::Unloaded, // loading; the poller sees it ready
+                Op::Unload if a.paths.own.is_some() => Server::Down,
+                Op::Boot if a.paths.own.is_some() && lazy => Server::Down,
+                _ if a.paths.engine() == Engine::Basalt => Server::Ready, // its start waits for that
+                _ if a.paths.own.is_some() => Server::Unloaded, // loading; the poller sees it ready
                 Op::Unload => Server::Unloaded,
                 Op::Start | Op::Boot | Op::Restart | Op::Switch if lazy => Server::Unloaded,
                 _ => Server::Ready,
             };
-            if matches!(op, Op::Start | Op::Boot | Op::Restart | Op::Switch) && a.paths.llama.is_none() {
+            if matches!(op, Op::Start | Op::Boot | Op::Restart | Op::Switch) && a.paths.own.is_none() {
                 load_presets(a, true); // the preset's context may have changed
             }
-            if !a.visible {
+            if !a.visible && !quiet && !gateway::hub().is_some_and(|h| h.coming_back()) {
                 let port = a.paths.port;
                 match op {
                     Op::Start if lazy => notify(a, "The model server is running", &format!("On port {port}. The model loads on the first request.")),
@@ -2735,6 +3372,9 @@ fn finish(a: &mut App, op: Op, result: Result<(), (String, String)>) {
                 a.error = Some((title, text));
             }
         },
+    }
+    if a.op.is_none() && matches!(op, Op::Stop | Op::Unload) {
+        app_ctx_over(a);
     }
     refresh(a);
     kick(a);
@@ -2799,22 +3439,32 @@ fn action(a: &mut App, name: &str) {
             resume(a);
             toast(a, "Keep offline is off: apps can start models again");
         }
-        #[cfg(feature = "private")]
+        #[cfg(feature = "self-test")]
         "self-test" => self_test(a),
         // every model without a result yet
         "benchmark" => {
             test_action(a, "new", "");
             test_action(a, "run", "");
         }
+        "two-pause" => pause_sharing(a, !a.settings.two_paused), // the tray icon's menu
         "speed-test" => {
             let id = a.paths.preset.clone();
             if !id.is_empty() {
                 speed_test(a, vec![id]);
             }
         }
-        "stop" => begin(a, Op::Stop),
-        "restart" => begin(a, Op::Restart),
-        "unload" => begin(a, Op::Unload),
+        "stop" => {
+            begin(a, Op::Stop);
+            by_hand();
+        }
+        "restart" => {
+            a.app_ctx = None; // the user's own context again
+            begin(a, Op::Restart)
+        }
+        "unload" => {
+            begin(a, Op::Unload);
+            by_hand();
+        }
         "load" => begin(a, Op::Load),
         "panel" => {
             if !a.visible {
@@ -2854,13 +3504,13 @@ fn action(a: &mut App, name: &str) {
             let url = gateway_url();
             let mut args: Vec<String> = vec!["connect".into(), "opencode".into(), "--write".into(), "--yes".into()];
             if !url.is_empty() {
-                let preset = if a.paths.preset.starts_with(LLAMA_PREFIX) { a.presets.first().map(|p| p.name.clone()).unwrap_or_default() } else { a.paths.preset.clone() };
+                let preset = if a.paths.own.is_some() { a.presets.first().map(|p| p.name.clone()).unwrap_or_default() } else { a.paths.preset.clone() };
                 let ctx = a.settings.model_ctx.get(&preset).copied().or_else(|| a.presets.iter().find(|p| p.name == preset).and_then(|p| p.ctx)).unwrap_or(65536);
                 args.extend(["--url".into(), url.trim_end_matches("/v1").to_string(), "--preset".into(), preset.clone(), "--context".into(), ctx.to_string()]);
                 if let Some(m) = strata_model_name(&preset) {
                     args.extend(["--model".into(), m]);
                 }
-            } else if a.server == Server::Down || a.paths.llama.is_some() {
+            } else if a.server == Server::Down || a.paths.own.is_some() {
                 toast(a, "Start a Strata model first");
                 return;
             }
@@ -2917,6 +3567,27 @@ fn action(a: &mut App, name: &str) {
             open_full(a, Some("guide"));
             each_bridge(a, |b| b.set_guide_page(0));
         }
+        // the pages about everything else than using the app, for people who want to know more, or their LLM
+        "docs" => {
+            let folder = a.paths.settings.with_file_name("docs");
+            let url = gateway_url();
+            if folder.join("README.md").is_file() {
+                win::shell_open_path(&folder);
+            } else if url.is_empty() {
+                toast(a, "Turn on the gateway first (Settings › Extensions)");
+            } else {
+                win::shell_open(&format!("{}/docs", url.trim_end_matches("/v1")));
+            }
+        }
+        "lost-folder" => {
+            if let Some(dir) = a.paths.settings.parent() {
+                win::shell_open_path(dir);
+            }
+        }
+        "lost-ok" => {
+            a.ui.global::<Bridge>().set_lost("".into());
+            refresh(a);
+        }
         "copy-gateway" => {
             let url = gateway_url();
             if !url.is_empty() {
@@ -2946,7 +3617,7 @@ fn action(a: &mut App, name: &str) {
             hide_if_transient(a);
         }
         "log" => {
-            let newest = ["last-start.log", "last-stop.log"]
+            let newest = ["last-start.log", "last-stop.log", "llama.log", "basalt.log"]
                 .iter()
                 .map(|n| a.paths.log_dir.join(n))
                 .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
@@ -2993,8 +3664,14 @@ fn action(a: &mut App, name: &str) {
         }
         "quit" => {
             get_ui::end(a);
+            addons::end();
             if let Some(h) = gateway::hub() {
                 h.shutdown(); // the voice and image servers the tray started
+            }
+            if let Some(p) = a.settings.two_served.take() {
+                if let Err(e) = share::pass_off(p) {
+                    log(&format!("couldn't stop Tailscale passing on {p}: {e}"));
+                }
             }
             // sharing runs only while the tray does: take back Tailscale's forwarding (the LAN forwarder stops with the tray)
             for p in std::mem::take(&mut a.settings.tailnet_served) {
@@ -3015,7 +3692,7 @@ fn action(a: &mut App, name: &str) {
 fn update_clicked(a: &mut App) {
     let redraw = || later(refresh);
     match update::click() {
-        update::Click::Check => update::check(redraw),
+        update::Click::Check => update::check(a.paths.chat.clone(), redraw),
         update::Click::Page(url) => win::shell_open(&url),
         update::Click::Download(m) => update::download(m, |setup| later(move |a| install_update(a, &setup)), redraw),
     }
@@ -3024,13 +3701,14 @@ fn update_clicked(a: &mut App) {
 
 /// Close the tray and let the installer replace it; it starts the new one when it's done.
 fn install_update(a: &mut App, setup: &std::path::Path) {
-    if update::in_use(&a.paths.chat) {
+    let chat = update::chat(&a.paths.chat);
+    if chat == update::Chat::Public && update::in_use(&a.paths.chat) {
         update::say("Close QwkChat, then click Update again.");
         return refresh(a);
     }
     // Setup refuses to go on while this is held
     win::release_instance();
-    match std::process::Command::new(setup).args(["/SILENT", "/NORESTART"]).spawn() {
+    match std::process::Command::new(setup).args(update::setup_args(chat)).spawn() {
         Ok(_) => action(a, "quit"),
         Err(e) => {
             win::single_instance();
@@ -3041,9 +3719,20 @@ fn install_update(a: &mut App, setup: &std::path::Path) {
 }
 
 fn toggle(a: &mut App, name: &str, on: bool) {
-    #[cfg(feature = "private")]
-    if let Some(id) = name.strip_prefix("extra:") {
-        gateway::app_pages::share(id, on);
+    if let Some((id, key)) = name.strip_prefix("addon:").and_then(|n| n.split_once(':')) {
+        match (key, on) {
+            ("", true) => a.addon_ask = Some(id.to_string()).filter(|_| a.addons.iter().any(|x| x.id == id && x.error.is_none())),
+            ("", false) => {
+                a.addon_ask = None;
+                if let Some(g) = a.settings.addons.get_mut(id).filter(|g| g.on) {
+                    g.on = false;
+                    log(&format!("add-on {id}: off"));
+                    a.settings.save(&a.paths.settings);
+                    sync_addons(a);
+                }
+            }
+            _ => addons::toggle(id, key, on),
+        }
         refresh(a);
         return;
     }
@@ -3052,6 +3741,7 @@ fn toggle(a: &mut App, name: &str, on: bool) {
         "opencode" => s.open_opencode_after_start = on,
         "mcp" => s.mcp_enabled = on,
         "one-app" => s.one_app = on,
+        "apps-ctx" => s.apps_ctx = on,
         "share-usage" => s.share_usage = on,
         "ollama" => s.ollama = Some(on),
         k if k.starts_with("ext-") => {
@@ -3061,6 +3751,7 @@ fn toggle(a: &mut App, name: &str, on: bool) {
                 // what needs the gateway goes with it
                 s.set_ext("services", false);
                 s.set_ext("mcp", false);
+                s.set_ext("two", false);
             }
             if key == "folders" && on {
                 s.set_ext("llama", true); // model folders run through llama.cpp
@@ -3077,7 +3768,7 @@ fn toggle(a: &mut App, name: &str, on: bool) {
             a.settings.save(&a.paths.settings);
             apply_extensions(a);
             refresh(a);
-            if key == "hotspot" {
+            if key == "hotspot" || key == "cputemp" {
                 kick(a);
             }
             return;
@@ -3101,6 +3792,14 @@ fn toggle(a: &mut App, name: &str, on: bool) {
         "movable" => s.movable = on,
         "share-tailnet" => s.share_tailnet = on,
         "share-lan" => s.share_lan = on,
+        "two-tailnet" => {
+            s.two_tailnet = on;
+            a.two_failed = None;
+        }
+        "two-lan" => s.two_lan = on,
+        "two-use" => s.two_use = on || !s.two_lend, // (a client always does)
+        "two-wait" => s.two_wait = on,
+        "two-fallback" => s.two_fallback = on,
         "miniblur" => s.mini_on_blur = on,
         "memalert" => s.memory_alert = on,
         "slowalert" => s.slowdown_alert = on,
@@ -3142,6 +3841,16 @@ fn choose(a: &mut App, kind: &str, value: &str) {
         return setup_action(a, what, value);
     }
     let before = PanelSetup::of(&a.settings);
+    if kind == "two-share" {
+        let ids: Vec<String> = shared_models(a).iter().map(|m| m.key.to_string()).collect();
+        a.settings.two_choose(value, &ids);
+        if let Some(h) = gateway::hub() {
+            h.set_settings(&a.settings);
+            h.drop_unshared();
+        }
+        a.settings.save(&a.paths.settings);
+        return refresh(a);
+    }
     let s = &mut a.settings;
     match kind {
         // Settings › Panel's editor
@@ -3177,7 +3886,7 @@ fn choose(a: &mut App, kind: &str, value: &str) {
         },
         "edit-reset" => {
             let d = Settings::default();
-            (s.items, s.buttons, s.bar_style, s.small_style) = (d.items, d.buttons, d.bar_style, d.small_style);
+            (s.items, s.buttons, s.bar_style, s.small_style, s.bar_split) = (d.items, d.buttons, d.bar_style, d.small_style, d.bar_split);
             s.fit_caps();
         }
         "edit-undo" => {
@@ -3188,6 +3897,7 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             return;
         }
         "small" => s.small_style = value.to_string(),
+        "barsplit" => s.bar_split = value == "on",
         "statusword" => {
             let Some((state, word)) = value.split_once('|') else { return };
             s.status_words.insert(state.to_string(), word.to_string());
@@ -3298,6 +4008,61 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             refresh(a);
             return;
         }
+        // off | server | client
+        "two-mode" => {
+            log(&format!("multi-device sharing: {value}"));
+            if value == "off" {
+                return toggle(a, "ext-two", false);
+            }
+            // "server" is the default: it uses the other one too, until that's turned off
+            if value == "client" || !s.two_lend {
+                s.set_two_mode(if value == "client" { value } else { "both" });
+            }
+            if !s.ext("two") {
+                return toggle(a, "ext-two", true);
+            }
+            if let Some(h) = gateway::hub() {
+                h.set_settings(s);
+                if !s.two_lend {
+                    h.free_from_guest();
+                }
+            }
+        }
+        "two-first" => s.two_first = value.to_string(),
+        "two-quiet" => s.two_quiet_min = value.parse::<u32>().unwrap_or(1).clamp(1, 240),
+        "two-send" => s.two_send = value.to_string(),
+        "two-pause" => return pause_sharing(a, value == "on"),
+        "two-invite" | "two-cancel" | "two-unpair" => {
+            a.two_msg.clear();
+            if let Some(h) = gateway::hub() {
+                match kind {
+                    "two-invite" => h.two_invite(),
+                    "two-cancel" => h.two_no_invite(),
+                    _ => a.two_msg = h.two_unpair().err().unwrap_or_default(),
+                }
+            }
+            refresh(a);
+            return;
+        }
+        "two-join" => {
+            let (addr, code) = value.split_once('|').map(|(x, y)| (x.to_string(), y.to_string())).unwrap_or_default();
+            let Some(h) = gateway::hub().filter(|_| !a.two_joining) else { return };
+            a.two_joining = true;
+            a.two_msg.clear();
+            std::thread::spawn(move || {
+                let r = h.two_join(&addr, &code);
+                later(move |a| {
+                    a.two_joining = false;
+                    match r {
+                        Ok(name) => toast(a, &format!("Paired with {name}")),
+                        Err(e) => a.two_msg = e,
+                    }
+                    refresh(a);
+                });
+            });
+            refresh(a);
+            return;
+        }
         "hold" => s.hold_secs = value.parse::<u32>().unwrap_or(60).min(600),
         "let-in" => {
             if let (Some(h), Ok(n)) = (gateway::hub(), value.parse()) {
@@ -3309,9 +4074,31 @@ fn choose(a: &mut App, kind: &str, value: &str) {
         // "id|auto" / "id|keep" / "id|manual"
         "policy" => {
             if let Some((id, p)) = value.split_once('|') {
+                // a text model kept loaded is the default one, and there's only one
+                if p == "keep" && !s.services.iter().any(|v| v.id == id) {
+                    s.set_default(id);
+                    if let Some(h) = gateway::hub() {
+                        h.park(false);
+                    }
+                }
                 if p == "auto" { s.policy.remove(id); } else { s.policy.insert(id.to_string(), p.to_string()); }
             }
         }
+        // ("": none)
+        "default-model" => {
+            s.set_default(value);
+            if let Some(h) = gateway::hub() {
+                h.park(false);
+            }
+        }
+        "default-rest" => {
+            s.default_rest = value.to_string();
+            if let Some(h) = gateway::hub() {
+                h.park(false);
+            }
+        }
+        "model-sort" => s.model_sort = value.to_string(),
+        "default-back" => s.default_back_min = value.parse::<u32>().unwrap_or(5).clamp(1, 600),
         // the "large" mark: a service's own, a text model's in `large`
         "large" => {
             if let Some(v) = s.services.iter_mut().find(|v| v.id == value) {
@@ -3394,12 +4181,18 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             }
         }
         "model" => {
-            switch_model(a, value);
+            switch_model(a, value, None);
             return;
         }
         "barstyle" => {
             s.bar_style = value.to_string();
             s.fit_caps();
+        }
+        "item-other" => {
+            let (key, other) = value.split_once('|').unwrap_or((value, ""));
+            if let Some(i) = s.items.iter_mut().find(|i| i.key == key) {
+                i.other = other.to_string();
+            }
         }
         k if k.starts_with("item-") => {
             edit_items(s, &k[5..], value);
@@ -3435,10 +4228,39 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             });
             return;
         }
+        "basalt-dir" => {
+            pick(a, |parent| win::pick_folder(parent, "Basalt's folder (with bin and serve in it)"), |a, dir| {
+                let Some(d) = basalt::folder(&dir) else {
+                    toast(a, "There's no bin\\basalt.exe in that folder");
+                    return;
+                };
+                log(&format!("Basalt is in {}", d.display()));
+                a.settings.basalt_dir = d;
+                files::forget();
+                basalt_restart(a);
+                a.settings.save(&a.paths.settings);
+                refresh(a);
+            });
+            return;
+        }
+        "basalt-add" => {
+            let model = a.settings.basalt_models.last().and_then(|m| m.file.parent()).unwrap_or("".as_ref());
+            let dir = win::first_dir(&[model, &a.settings.pick_dir]);
+            pick(a, move |parent| win::pick_file(parent, win::BASALT_FILES, &dir).map(|p| { let _ = basalt::facts_now(&p); p }), |a, path| {
+                remember_dir(a, &path);
+                match add_basalt_model(&mut a.settings, path) {
+                    Ok(name) => each_bridge(a, |b| b.set_model_sel(format!("{BASALT_PREFIX}{name}").into())),
+                    Err(e) => return toast(a, &e),
+                }
+                a.settings.save(&a.paths.settings);
+                refresh(a);
+            });
+            return;
+        }
         "rename" => {
             let (id, name) = value.split_once('\n').unwrap_or((value, ""));
             let name = name.trim();
-            let own = id.strip_prefix(LLAMA_PREFIX).unwrap_or(id);
+            let own = plain(id);
             if name.is_empty() || name == own {
                 s.model_names.remove(id);
             } else {
@@ -3451,6 +4273,27 @@ fn choose(a: &mut App, kind: &str, value: &str) {
                 win::shell_open(value);
             }
             return;
+        }
+        "addon-yes" => return addon_on(a, value),
+        "cputemp" => return cpu_temperature(a, value),
+        "addon-no" => {
+            a.addon_ask = None;
+            return refresh(a);
+        }
+        "addons-folder" => {
+            let d = addons::dir(&a.paths.settings);
+            let _ = std::fs::create_dir_all(&d);
+            win::shell_open(&d.display().to_string());
+            return;
+        }
+        "addons-look" => {
+            a.addons = addons::load(&addons::dir(&a.paths.settings));
+            sync_addons(a);
+            toast(a, &match a.addons.len() {
+                1 => "1 add-on found".into(),
+                n => format!("{n} add-ons found"),
+            });
+            return refresh(a);
         }
         "copy-text" => {
             win::copy_text(a.tray.hwnd, value);
@@ -3494,7 +4337,10 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             return;
         }
         "model-remove" => {
-            let Some(name) = value.strip_prefix(LLAMA_PREFIX).map(str::to_string) else { return };
+            let engine = Engine::of(value);
+            if !engine.ends() {
+                return;
+            }
             if a.paths.preset == value {
                 if a.server != Server::Down {
                     toast(a, "Stop it before removing it");
@@ -3507,7 +4353,7 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             }
             a.settings.remove_model(value);
             each_bridge(a, |b| b.set_model_sel("".into()));
-            log(&format!("llama.cpp model removed: {name}"));
+            log(&format!("{} model removed: {}", engine.name(), plain(value)));
         }
         // another entry for the same file, then its page
         "model-copy" => {
@@ -3519,7 +4365,7 @@ fn choose(a: &mut App, kind: &str, value: &str) {
             toast(a, "Profile created: change its settings here");
             each_bridge(a, |b| b.set_model_sel(new.as_str().into()));
         }
-        "model-ctx" | "model-moe" | "model-moe-layers" | "model-senses" | "model-senses-ram" => {
+        "model-ctx" | "model-moe" | "model-moe-layers" | "model-senses" | "model-senses-ram" | "model-compact" | "model-drafter" => {
             let (id, ctx) = value.split_once('|').unwrap_or((value, ""));
             let id = id.to_string();
             if let Some(name) = id.strip_prefix(LLAMA_PREFIX) {
@@ -3542,9 +4388,26 @@ fn choose(a: &mut App, kind: &str, value: &str) {
                     a.paths.use_model(&id, &a.settings); // used from the next start
                     set_backend(&a.paths);
                 }
+            } else if Engine::of(&id) == Engine::Basalt {
+                if let Some(m) = a.settings.basalt_models.iter_mut().find(|m| m.name == plain(&id)) {
+                    match kind {
+                        "model-ctx" => m.ctx = ctx.parse().unwrap_or(m.ctx),
+                        "model-senses" => m.vision = !m.vision,
+                        "model-compact" => m.kv = if m.kv == "compact" { String::new() } else { "compact".into() },
+                        "model-drafter" => m.drafter = ctx.to_string(),
+                        _ => return,
+                    }
+                }
+                if a.paths.preset == id {
+                    a.paths.use_model(&id, &a.settings); // used from the next start
+                    set_backend(&a.paths);
+                }
             } else if let Ok(c) = ctx.parse::<u32>() {
                 // Strata: passed as --context at the preset's next start
                 a.settings.model_ctx.insert(id.clone(), c);
+            }
+            if a.app_ctx.as_ref().is_some_and(|c| c.0 == id) && kind == "model-ctx" {
+                a.app_ctx = None;
             }
             if a.paths.preset == id && a.server != Server::Down {
                 a.restart_hint = Some(id);
@@ -3553,10 +4416,12 @@ fn choose(a: &mut App, kind: &str, value: &str) {
         "thinking" => {
             s.thinking = (!value.is_empty()).then(|| value.to_string());
             apply_thinking(a);
+            basalt_restart(a);
         }
         "thinkcap" => {
             s.thinking_cap = value.parse().unwrap_or(0);
             apply_thinking(a);
+            basalt_restart(a);
         }
         _ => return,
     }
@@ -3633,18 +4498,29 @@ fn add_llama_model(s: &mut Settings, path: PathBuf) -> String {
         name = format!("{base}-{n}");
         n += 1;
     }
-    let mut port = 8081;
-    while s.llama_models.iter().any(|m| m.port == port) {
-        port += 1;
-    }
+    let port = s.free_port(8081);
     let big = std::fs::metadata(&path).map(|m| m.len() > 9 << 30).unwrap_or(false);
     log(&format!("llama.cpp model added: {name} ({})", path.display()));
     s.llama_models.push(config::LlamaModel { name: name.clone(), gguf: path, port, cpu_moe: big, ..Default::default() });
     name
 }
 
-/// llama-server has no idle unload of its own: stop it after the idle time (Settings › General; 10 min if unset).
-fn llama_idle(a: &mut App, health: Server) {
+/// A picked .basalt file becomes a Basalt model. Err: why it can't.
+fn add_basalt_model(s: &mut Settings, path: PathBuf) -> Result<String, String> {
+    let facts = basalt::read(&path).map_err(|e| format!("That file can't be used: {e}"))?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "model".into());
+    let base = stem.strip_suffix("-01").unwrap_or(&stem).to_string(); // the first part of a split one
+    let name = std::iter::once(base.clone()).chain((2..).map(|i| format!("{base}-{i}")))
+        .find(|n| !s.basalt_models.iter().any(|m| m.name.eq_ignore_ascii_case(n))).unwrap_or(base);
+    let new = config::BasaltModel::default();
+    let ctx = if facts.layout.max_ctx > 0 { new.ctx.min(facts.layout.max_ctx.min(u32::MAX as u64) as u32) } else { new.ctx };
+    log(&format!("Basalt model added: {name} ({})", path.display()));
+    s.basalt_models.push(config::BasaltModel { name: name.clone(), file: path, port: s.free_port(8110), ctx, ..new });
+    Ok(name)
+}
+
+/// llama-server and Basalt are stopped after the idle time (Settings › General; 10 min if unset).
+fn own_idle(a: &mut App, health: Server) {
     let m = &a.sample.metrics;
     let reqs = m.as_ref().map(|m| m.total_requests).unwrap_or(0);
     if health != Server::Ready || m.as_ref().map(|m| m.running > 0).unwrap_or(false) || reqs != a.llama_reqs {
@@ -3652,18 +4528,25 @@ fn llama_idle(a: &mut App, health: Server) {
         a.llama_reqs = reqs;
         return;
     }
-    let min = a.settings.idle_unload_min.unwrap_or(10) as u64;
+    let min = a.settings.idle_min_of(&a.paths.preset).unwrap_or(10) as u64;
     if min > 0 && a.op.is_none() && a.llama_active.elapsed() > Duration::from_secs(min * 60) {
-        log(&format!("llama.cpp idle for {min} min: stopping"));
+        log(&format!("{} idle for {min} min: stopping", a.paths.engine().name()));
         a.llama_active = Instant::now();
         begin(a, Op::Unload);
     }
 }
 
+/// Basalt reads its settings when it starts: a running one has the old ones until then.
+fn basalt_restart(a: &mut App) {
+    if a.paths.engine() == Engine::Basalt && a.server != Server::Down {
+        a.restart_hint = Some(a.paths.preset.clone());
+    }
+}
+
 /// Send the thinking default to Strata (in the background; it keeps it between starts).
 fn apply_thinking(a: &App) {
-    if a.paths.llama.is_some() {
-        return; // llama-server has no server-wide thinking default; chats set it themselves
+    if a.paths.own.is_some() {
+        return; // Basalt gets it at each start; llama-server has no such default, and chats set it themselves
     }
     let port = a.port.load(Ordering::Relaxed);
     let effort = a.settings.thinking.clone();
@@ -3717,7 +4600,7 @@ fn setup_action(a: &mut App, what: &str, value: &str) {
                 }
             } else if what == "switch" {
                 a.settings.save(&a.paths.settings);
-                switch_model(a, id);
+                switch_model(a, id, None);
                 return;
             }
         }
@@ -3734,14 +4617,15 @@ struct PanelSetup {
     buttons: Vec<String>,
     bar_style: String,
     small_style: String,
+    bar_split: bool,
 }
 
 impl PanelSetup {
     fn of(s: &Settings) -> Self {
-        Self { items: s.items.clone(), buttons: s.buttons.clone(), bar_style: s.bar_style.clone(), small_style: s.small_style.clone() }
+        Self { items: s.items.clone(), buttons: s.buttons.clone(), bar_style: s.bar_style.clone(), small_style: s.small_style.clone(), bar_split: s.bar_split }
     }
     fn put(self, s: &mut Settings) {
-        (s.items, s.buttons, s.bar_style, s.small_style) = (self.items, self.buttons, self.bar_style, self.small_style);
+        (s.items, s.buttons, s.bar_style, s.small_style, s.bar_split) = (self.items, self.buttons, self.bar_style, self.small_style, self.bar_split);
     }
 }
 
@@ -3847,6 +4731,16 @@ fn editor_state(b: &Bridge, blocks: &Rc<VecModel<EditBlock>>, s: &Settings, drag
         })
         .collect();
     b.set_edit_sel(rows.iter().find(|r| r.key == sel && !r.shelf).cloned().unwrap_or_default());
+    // what can stand in for the picked one while it has nothing to show
+    let mut others = vec![Choice { key: "".into(), label: "Nothing".into() }];
+    let item = s.items.iter().find(|i| i.key == sel);
+    let other = item.and_then(|i| s.other_for(i)).map(|k| (k.key, k.label)).unwrap_or(("", "Nothing"));
+    others.extend(item.map(|i| s.others_for(i)).unwrap_or_default().iter().map(|k| Choice { key: k.key.into(), label: k.label.into() }));
+    if b.get_edit_others().iter().ne(others.iter().cloned()) {
+        b.set_edit_others(ModelRc::new(VecModel::from(others)));
+    }
+    b.set_edit_other(other.0.into());
+    b.set_edit_other_text(other.1.into());
     sync(blocks, rows);
     if b.get_edit_blocks().row_count() != blocks.row_count() || blocks.row_count() == 0 || !b.get_edit_ready() {
         b.set_edit_blocks(ModelRc::from(blocks.clone()));
@@ -3926,6 +4820,7 @@ fn panel_settings(b: &Bridge, s: &Settings) {
 
     b.set_opt_bar_style(s.bar_style.clone().into());
     b.set_opt_small_style(s.small_style.clone().into());
+    b.set_opt_bar_split(s.bar_split);
     b.set_pv_label_w(pv.label_w);
 }
 
@@ -3933,7 +4828,7 @@ fn panel_settings(b: &Bridge, s: &Settings) {
 /// What the panel's two bottom buttons can be (Settings › Panel).
 const BUTTON_KEYS: [(&str, &str); 6] = [("web", "Web UI"), ("restart", "Restart"), ("chat", "Chat"), ("opencode", "OpenCode"), ("copy", "Copy API"), ("logs", "Logs")];
 
-const MINI_KEYS: [(&str, &str); 10] = [
+const MINI_KEYS: [(&str, &str); 12] = [
     ("status", "Status"),
     ("vram", "VRAM"),
     ("ram", "RAM"),
@@ -3942,12 +4837,15 @@ const MINI_KEYS: [(&str, &str); 10] = [
     ("perf", "Performance"),
     ("temp", "GPU temp"),
     ("hotspot", "Hotspot"),
+    ("cpu", "CPU load"),
+    ("cputemp", "CPU temp"),
     ("last", "Last"),
     ("shared", "Shared"),
 ];
 
 /// Pick another Strata preset: a running server switches to it; a stopped one starts it next time.
-fn switch_model(a: &mut App, name: &str) {
+/// `ctx`: with the context an app asked for (model, context, app).
+fn switch_model(a: &mut App, name: &str, ctx: Option<(String, u32, String)>) {
     if name == a.paths.preset {
         return;
     }
@@ -3955,10 +4853,12 @@ fn switch_model(a: &mut App, name: &str) {
         toast(a, "Wait for the current step to finish");
         return;
     }
+    a.app_ctx = ctx;
     let old = (a.paths.preset.clone(), a.paths.port);
     a.paths.use_model(name, &a.settings);
     set_backend(&a.paths);
     a.llama_active = Instant::now();
+    a.text_used = None;
     a.port.store(a.paths.port, Ordering::Relaxed);
     a.settings.preset = (name != PRESET).then(|| name.to_string());
     sync_sharing(a);
@@ -3969,7 +4869,9 @@ fn switch_model(a: &mut App, name: &str) {
         a.switch_from = Some(old);
         begin(a, Op::Switch);
     } else {
-        toast(a, &format!("Start runs {}", a.settings.model_label(name)));
+        if !std::mem::take(&mut a.quiet) {
+            toast(a, &format!("Start runs {}", a.settings.model_label(name)));
+        }
         refresh(a);
         kick(a);
     }
@@ -3978,7 +4880,8 @@ fn switch_model(a: &mut App, name: &str) {
 /// The model to use when none is chosen: the first in the list (other than `not`).
 fn first_model(a: &App, not: Option<&str>) -> Option<String> {
     let llama = a.settings.llama_shown().map(|m| format!("{LLAMA_PREFIX}{}", m.name));
-    a.presets.iter().map(|p| p.name.clone()).chain(llama).find(|n| Some(n.as_str()) != not)
+    let basalt = a.settings.basalt_shown().map(|m| format!("{BASALT_PREFIX}{}", m.name));
+    a.presets.iter().map(|p| p.name.clone()).chain(llama).chain(basalt).find(|n| Some(n.as_str()) != not)
 }
 
 fn pick_first_model(a: &mut App) {
@@ -4135,7 +5038,8 @@ fn load_presets(a: &mut App, force: bool) {
             if !list.is_empty() {
                 // a context picked here that the preset now has: Strata keeps it, nothing left to pass
                 let before = a.settings.model_ctx.len();
-                a.settings.model_ctx.retain(|id, c| !list.iter().any(|p| &p.name == id && p.ctx == Some(*c)));
+                let touched = &a.ctx_touched;
+                a.settings.model_ctx.retain(|id, c| touched.contains(id) || !list.iter().any(|p| &p.name == id && p.ctx == Some(*c)));
                 if a.settings.model_ctx.len() != before {
                     a.settings.save(&a.paths.settings);
                 }
@@ -4467,7 +5371,7 @@ fn hide_list(a: &mut App) {
 }
 
 /// The panel's windows, tried without a mouse: a folder's list, and shrinking and growing. The log says how it went.
-#[cfg(feature = "private")]
+#[cfg(feature = "self-test")]
 fn self_test(a: &mut App) {
     fn at(h: isize) -> (i32, i32, i32, i32) {
         let mut r = unsafe { std::mem::zeroed() };
@@ -4707,7 +5611,7 @@ mod snapshot {
 
     /// The Models tab's context dropdown, clicked with a simulated pointer while the panel refreshes its model rows
     /// in the middle of the click (as the tray does every couple of seconds): once with a new list of choices (what
-    /// it did), once keeping the list (`keep_lists`). The first Qwen4 row's dropdown is at about (263, 261) logical.
+    /// it did), once keeping the list (`keep_lists`). The first Qwen4 row's dropdown is at about (263, 353) logical.
     fn click_test(ui: &PanelWindow, window: &Rc<MinimalSoftwareWindow>, now: &Rc<Cell<Duration>>) {
         use slint::platform::{PointerEventButton, WindowEvent};
         let b = ui.global::<Bridge>();
@@ -4729,9 +5633,9 @@ mod snapshot {
             let rows = b.get_models();
             let models = rows.as_any().downcast_ref::<VecModel<ModelInfo>>().expect("a VecModel");
             // exactly as the control: open, then press and release on 16K, with a refresh between the two
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(234.0, 261.0) });
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(234.0, 261.0), button: PointerEventButton::Left });
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(234.0, 261.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(234.0, 353.0) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(234.0, 353.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(234.0, 353.0), button: PointerEventButton::Left });
             tick(100);
             let at = pos(200.0, Y16.with(|y| y.get()));
             window.dispatch_event(WindowEvent::PointerMoved { position: at });
@@ -4757,23 +5661,23 @@ mod snapshot {
         };
         // a model's name opens its settings (to the left of the first dropdown)
         picked.borrow_mut().clear();
-        window.dispatch_event(WindowEvent::PointerMoved { position: pos(70.0, 261.0) });
-        window.dispatch_event(WindowEvent::PointerPressed { position: pos(70.0, 261.0), button: PointerEventButton::Left });
-        window.dispatch_event(WindowEvent::PointerReleased { position: pos(70.0, 261.0), button: PointerEventButton::Left });
+        window.dispatch_event(WindowEvent::PointerMoved { position: pos(70.0, 353.0) });
+        window.dispatch_event(WindowEvent::PointerPressed { position: pos(70.0, 353.0), button: PointerEventButton::Left });
+        window.dispatch_event(WindowEvent::PointerReleased { position: pos(70.0, 353.0), button: PointerEventButton::Left });
         tick(100);
         println!("click-test: {} a model's name opens its settings", if picked.borrow().iter().any(|p| p.starts_with("model-open ")) { "ok    " } else { "FAIL  " });
         // direct: open Thinking, then click "Off" (about (236, 207) logical) with different timings
         for (label, gap) in [("no gap", 0u64), ("40 ms gap", 40), ("400 ms gap", 400)] {
             picked.borrow_mut().clear();
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(244.0, 144.0) });
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(244.0, 144.0), button: PointerEventButton::Left });
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(244.0, 144.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(244.0, 228.0) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(244.0, 228.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(244.0, 228.0), button: PointerEventButton::Left });
             tick(300);
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(236.0, 207.0) });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(236.0, 291.0) });
             tick(100);
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(236.0, 207.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(236.0, 291.0), button: PointerEventButton::Left });
             if gap > 0 { tick(gap); }
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(236.0, 207.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(236.0, 291.0), button: PointerEventButton::Left });
             tick(300);
             println!("click-test: {} Thinking › Off, {label}", if picked.borrow().iter().any(|p| p == "thinking off") { "ok    " } else { "FAIL  " });
             window.dispatch_event(WindowEvent::PointerPressed { position: pos(5.0, 5.0), button: PointerEventButton::Left });
@@ -4782,11 +5686,11 @@ mod snapshot {
         }
         // control: where are the choices? open, then click down the popup with no refresh until one is picked
         let mut found = None;
-        for y in (60..380).step_by(8) {
+        for y in (60..520).step_by(8) {
             picked.borrow_mut().clear();
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(234.0, 261.0) });
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(234.0, 261.0), button: PointerEventButton::Left });
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(234.0, 261.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(234.0, 353.0) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(234.0, 353.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(234.0, 353.0), button: PointerEventButton::Left });
             tick(100);
             let at = pos(200.0, y as f32);
             window.dispatch_event(WindowEvent::PointerMoved { position: at });
@@ -5005,6 +5909,7 @@ mod snapshot {
         let ui = PanelWindow::new().unwrap();
         ui.show().unwrap();
         let b = ui.global::<Bridge>();
+        wire_ctx(&b);
         b.set_subtitle("qwen4-35b".into());
         b.set_error_title("The model didn't start".into());
         b.set_error_text("error: the engine exited before it was ready (see the log)".into());
@@ -5053,6 +5958,22 @@ mod snapshot {
         if let Some(i) = perfbar_style.items.iter_mut().find(|i| i.key == "context") {
             *i = config::PanelItem { sub: true, ..config::PanelItem::new("perf", true) };
         }
+        // no expert cache data (a llama.cpp model): the CPU's temperature there, its load for the context bar
+        let mut other_style = Settings::default();
+        for i in other_style.items.iter_mut() {
+            match i.key.as_str() {
+                "cache" => i.other = "cputemp".into(),
+                "context" => i.other = "cpu".into(),
+                _ => {}
+            }
+        }
+        let mut known_speed = Speed::new();
+        known_speed.remembered = Some(51.0);
+        let split = |small: &str, form: &str| Settings { bar_split: true, small_style: small.into(), mini_form: form.into(), mini_stats: vec!["vram".into(), "ram".into()], ..Default::default() };
+        let (split_row, split_stack, split_pie) = (split("row", "bar"), split("stack", "bar"), split("pie", "pie"));
+        let mut unloaded = monitor::example().0;
+        unloaded.metrics = None;
+        unloaded.models = None;
         let mut perf_speed = monitor::example().1;
         perf_speed.tested = Some(43.0);
         let mut pie_style = Settings::default();
@@ -5144,6 +6065,11 @@ mod snapshot {
             ("ready", "settings", "models", false, "msel"),
             ("ready", "full", "models", false, "msel"),
             ("ready", "full", "models", false, "nsel"),
+            ("ready", "full", "models", false, "default"),
+            ("ready", "full", "models", true, "none"),
+            ("ready", "full", "devices", true, "two-off"),
+            ("ready", "settings", "models", true, "default"),
+            ("ready", "full", "general", false, "default"),
             ("ready", "full", "models", false, "hsel"),
             ("ready", "full", "models", false, "bench"),
             ("ready", "main", "", false, "perf"),
@@ -5156,6 +6082,7 @@ mod snapshot {
             ("ready", "settings", "models", false, "dsel"),
             ("ready", "main", "", false, "gpu"),
             ("ready", "full", "general", false, "ready"),
+            ("ready", "full", "general", false, "lost"),
             ("ready", "settings", "general", false, "short"),
             ("down", "menu", "", false, "halted"),
             ("down", "main", "", false, "halted"),
@@ -5172,11 +6099,38 @@ mod snapshot {
             ("ready", "full", "models", false, "wsel"),
             ("ready", "full", "models", false, "folders"),
             ("ready", "full", "models", false, "lsel"),
+            ("ready", "full", "models", true, "lsel-b"),
+            ("ready", "full", "models", true, "bsel"),
+            ("ready", "full", "models", false, "bsel"),
+            ("ready", "full", "models", false, "dsel"),
+            ("ready", "full", "alerts", false, "ready"),
             ("ready", "full", "extensions", false, "ready"),
+            ("ready", "full", "extensions", false, "temp-ask"),
+            ("ready", "full", "extensions", true, "temp-on"),
             ("ready", "full", "network", false, "ready"),
+            ("ready", "full", "devices", false, "two-new"),
+            ("ready", "full", "devices", true, "two-code"),
+            ("ready", "full", "devices", false, "two"),
+            ("ready", "main", "", false, "two-guest"),
+            ("ready", "main", "", true, "two-out"),
+            ("ready", "main", "", false, "two-idle"),
+            ("ready", "main", "", false, "two-paused"),
+            ("ready", "full", "devices", true, "two-server"),
+            ("ready", "full", "devices", false, "two-client"),
             ("ready", "full", "claude", false, "share"),
             ("ready", "full", "icon", false, "ready"),
             ("ready", "full", "panel", true, "ready"),
+            ("ready", "full", "panel", false, "other"),
+            ("unloaded", "main", "", false, "known"),
+            ("unloaded", "main", "", false, "stand-in"),
+            ("unloaded", "main", "", false, "splitoff"),
+            ("ready", "main", "", false, "split"),
+            ("ready", "main", "", true, "split"),
+            ("ready", "main", "", false, "splitstack"),
+            ("ready", "main", "", true, "splitpie"),
+            ("ready", "mini", "", false, "split"),
+            ("ready", "mini", "", false, "splitpie"),
+            ("ready", "full", "panel", false, "split"),
             ("ready", "settings", "icon", false, "mini"),
             ("ready", "mini", "", false, "mini"),
             ("unloaded", "mini", "", false, "mini"),
@@ -5191,6 +6145,7 @@ mod snapshot {
             b.set_load_frac(f);
             b.set_load_text(t.as_str().into());
             b.set_setup_done(*data != "first");
+            b.set_lost(if *data == "lost" { lost_text("trailing comma at line 41 column 3", Some("tray-settings.damaged-2026-01-02.json")) } else { String::new() }.into());
             let place = |i: usize, want: bool, state: i32, result: &str| {
                 let p = setup::PLACES[i];
                 PlaceRow { key: p.0.into(), label: p.1.into(), what: p.2.into(), place: p.3.into(), want, state, result: result.into() }
@@ -5208,6 +6163,10 @@ mod snapshot {
                 "slowmini" => &mini_style,
                 "row" => &row_style,
                 "perf" => &perf_style,
+                "other" | "stand-in" => &other_style,
+                "split" | "splitoff" => &split_row,
+                "splitstack" => &split_stack,
+                "splitpie" => &split_pie,
                 "perfbar" => &perfbar_style,
                 "pie" | "slowpie" => &pie_style,
                 "mini" => &mini_style,
@@ -5224,6 +6183,7 @@ mod snapshot {
             let (sample, speed, live) = match *data {
                 "slow" | "slowpie" | "slowbars" | "slowmini" | "perfbar" => (&slow, &slow_speed, true),
                 "perf" => (&ready, &perf_speed, true),
+                "known" | "stand-in" | "splitoff" => (&unloaded, &known_speed, true),
                 "down" => (&down, &Speed::new(), false),
                 _ => (&ready, &ready_speed, true),
             };
@@ -5266,7 +6226,7 @@ mod snapshot {
                 b.set_tiles(ModelRc::new(VecModel::from(mv.tiles)));
             }
             panel_settings(&b, settings);
-            let sel = if *data == "sel" { "speed" } else { "" };
+            let sel = match *data { "sel" => "speed", "other" => "cache", _ => "" };
             b.set_item_sel(sel.into());
             editor_state(&b, &edit_blocks, settings, None, sel, *data == "sel");
             b.set_bar_label_w(v.label_w);
@@ -5299,12 +6259,13 @@ mod snapshot {
                 detail: detail.into(),
                 hidden,
                 llama,
+                basalt: Default::default(),
                 ctx,
                 moe: llama,
-                path: if llama { r"C:\AI\qwen4-35b\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".into() } else { "".into() },
+                path: if llama { r"C:\Users\you\AppData\Roaming\Jan\data\llamacpp\models\Qwen4-35B-A3B-Uncensored-Aggressive-Q4_K_M\model.gguf".into() } else { "".into() },
                 restart: (!llama && *data == "msel") || (name == PRESET && *data == "q-models"),
                 kind: "text".into(),
-                policy: "auto".into(),
+                policy: if name == PRESET && *data == "default" { "keep".into() } else { "auto".into() },
                 large: true,
                 idle: -1,
                 loaded: name == PRESET,
@@ -5316,7 +6277,7 @@ mod snapshot {
                 moe_suggest: -1,
                 group: if !llama { "Strata".into() } else if detail.contains("from Jan") { "Jan".into() } else { "llama.cpp".into() },
                 pinned: false,
-                senses: if llama { 1 } else { 0 }, senses_ram: false, senses_title: "Pictures and sound".into(), senses_note: "Takes about 0.9 GB. Off: it only reads text.".into(),
+                senses: if llama { 1 } else { 0 }, senses_ram: false, senses_title: "Pictures and sound".into(), senses_note: "Takes about 0.9 GB".into(),
                 tested: if llama { "48 tok/s".into() } else { "".into() }, tested_note: if llama { "Measured 2026-12-22".into() } else { "".into() }, tested_now: if llama { "Last answer: 28 tok/s with 41.3K tokens in use, 58% of that".into() } else { "".into() }, testing: false, picked: llama, queued: false, failed: "".into(), of_best: if llama { 0.8 } else { 0.0 }, sees: name.contains("Gemma") || !llama, hears: name.contains("Gemma"), tools: true, thinks: !llama, loading: false, slowed: true, cpu: false,
                 vram_est: if llama { "~10.9 GB".into() } else { "~0.7 GB".into() },
                 short: if llama { "32K · llama.cpp".into() } else { "64K · Strata · qwen4-35b-a3b UD-Q4_K_M".into() },
@@ -5331,10 +6292,11 @@ mod snapshot {
                     SetupRow { name: "long".into(), detail: "128K · 34 expert layers in RAM".into(), on: false },
                 ])) } else { ModelRc::default() },
                 max_ctx: if llama { 262144 } else { 1048576 },
+                mem_base: if llama { 7.4 } else { 32.3 }, kv_full: 0.032, kv_swa: 0.0, kv_window: 0, layer_gb: if llama { 0.47 } else { 0.0 }, app_ctx: if llama || *data != "default" { "".into() } else { "QwkChat has it running with 128K for now".into() },
                 default_ctx: if llama { 262144 } else { 131072 },
             };
             let svc = |name: &str, label: &str, kind: &str, detail: &str, loaded: bool, installed: bool, large: bool, experts: i32| ModelInfo {
-                name: name.into(), label: label.into(), custom: false, detail: detail.into(), hidden: false, llama: false, ctx: 0, moe: false,
+                name: name.into(), label: label.into(), custom: false, detail: detail.into(), hidden: false, llama: false, basalt: Default::default(), ctx: 0, moe: false,
                 path: if installed { r"C:\AI\breeze-tts\breeze-tts-2-q8_0.gguf".into() } else { r"C:\AI\audio.cpp\audiocpp_server.exe · C:\AI\drama-3\drama-3-backbone-4bit-experts-Q4_K_S.gguf".into() },
                 restart: false, kind: kind.into(), policy: if name == "breeze" { "keep".into() } else { "auto".into() }, large, idle: 10, loaded, installed, experts,
                 vram: if large { "~10 GB VRAM, ~14 GB RAM".into() } else { "~4 GB VRAM, ~2 GB RAM".into() },
@@ -5353,6 +6315,7 @@ mod snapshot {
                 ctx_choices: ModelRc::default(),
         setups: ModelRc::default(),
                 max_ctx: 0,
+                mem_base: 0.0, kv_full: 0.0, kv_swa: 0.0, kv_window: 0, layer_gb: 0.0, app_ctx: "".into(),
                 default_ctx: 0,
             };
             let services = vec![
@@ -5370,6 +6333,12 @@ mod snapshot {
             b.set_opt_mcp(*data == "share");
             b.set_opt_mcp_images("image".into());
             b.set_opt_hold(5);
+            b.set_opt_default_back(5);
+            b.set_default_name(if *data == "default" { "Qwen4 35B".into() } else { "".into() });
+            b.set_default_id(if *data == "default" { PRESET.into() } else { "".into() });
+            b.set_default_standby(true);
+            b.set_opt_default_rest("standby".into());
+            b.set_opt_model_sort_key(if *data == "default" { "size".into() } else { "".into() });
             b.set_opt_share_usage(true);
             b.set_app_test("SwarmUI answered: 12 models".into());
             b.set_app_state(2);
@@ -5421,29 +6390,84 @@ mod snapshot {
             b.set_opt_ollama(true);
             b.set_tests_open(*data == "bench");
             b.set_tests_picked(2);
-            b.set_model_sel(match *data { "msel" | "nsel" => PRESET.into(), "lsel" => "llama:qwen4-q4km".into(), "ssel" => "breeze".into(), "dsel" => "drama-3".into(), "wsel" => "swarmui".into(), "hsel" => "parakeet".into(), _ => "".into() });
+            b.set_model_sel(match *data { "msel" | "nsel" => PRESET.into(), "default" if *tab == "models" => PRESET.into(), "lsel" | "lsel-b" => "llama:qwen4-q4km".into(), "bsel" => "basalt:qwen4-nvfp4".into(), "ssel" => "breeze".into(), "dsel" => "drama-3".into(), "wsel" => "swarmui".into(), "hsel" => "parakeet".into(), _ => "".into() });
             b.set_ctx_setups(if *data == "models-ctx" { all[2].setups.clone() } else { ModelRc::default() });
             let mut lsel = all[2].clone();
             lsel.layers = 41;
             lsel.moe_layers = 30;
             lsel.moe_suggest = 28;
-            b.set_sel_info(match *data { "lsel" => lsel, "ssel" => services[0].clone(), "dsel" => services[1].clone(), "wsel" => services[3].clone(), "hsel" => services[4].clone(), _ => all[0].clone() });
+            // a Basalt model with everything its page can show
+            let mut bsel = mi("basalt:qwen4-nvfp4", "qwen4-nvfp4", "Basalt · 128K", false, false, 131072);
+            let c = |k: &str, l: &str| Choice { key: k.into(), label: l.into() };
+            bsel.basalt = BasaltInfo { on: true, compact: true, other_kv: "".into(), drafter: "".into(),
+                drafters: ModelRc::new(VecModel::from(vec![c("", "Automatic"), c("dmtp", "Both"), c("dflash2", "DFlash 2"), c("mtp", "MTP")])) };
+            (bsel.senses, bsel.senses_title, bsel.senses_note) = (2, "Pictures".into(), "Off, which saves about 0.8 GB".into());
+            (bsel.path, bsel.mem_base, bsel.kv_full, bsel.default_ctx) = (r"D:\Models\Qwen4-35B-A3B-NVFP4.basalt".into(), 21.5, 0.0117, 8192);
+            b.set_sel_info(match *data { "bsel" => bsel, "lsel" | "lsel-b" => lsel, "ssel" => services[0].clone(), "dsel" => services[1].clone(), "wsel" => services[3].clone(), "hsel" => services[4].clone(), _ => all[0].clone() });
             b.set_side_left(*data == "lsel" || *data == "models-left");
             ui.set_full(*view == "full");
             b.set_max_h(if *data == "short" { 640.0 } else { 10000.0 });
             b.set_ext_llama(true);
+            b.set_ext_basalt(data.starts_with("bsel") || *tab == "extensions");
+            b.set_has_basalt(*light);
+            b.set_basalt_dir(r"C:\Tools\basalt-v0.12.0-windows-x64".into());
+            b.set_basalt_lacks(if *light { basalt::lacks("none".as_ref()).unwrap_or("") } else { "" }.into());
             b.set_ext_gateway(true);
             b.set_ext_services(true);
             b.set_ext_mcp(true);
             b.set_ext_sharing(*data != "nosharing");
+            b.set_ext_two(data.starts_with("two") && *data != "two-off");
+            b.set_two_paired(!matches!(*data, "two-new" | "two-code"));
+            b.set_two_ok(true);
+            b.set_two_free(true);
+            b.set_two_name("LIVING-ROOM".into());
+            b.set_two_line("Free".into());
+            b.set_two_detail("NVIDIA GeForce RTX 4070 12 GB · over your network, 1 ms".into());
+            b.set_two_models("3 models on both PCs, 2 only there".into());
+            b.set_two_code(if *data == "two-code" { "7KQ2-M9XD-0RTV-C4HB" } else { "" }.into());
+            b.set_two_code_mins(10);
+            b.set_two_addr("192.168.1.20 or my-pc.example.ts.net".into());
+            b.set_two_msg(if *data == "two-new" { "The code isn't right, or it's used up: show a new one there" } else { "" }.into());
+            b.set_two_guest(if *data == "two-guest" { "Gemma 4 E4B" } else { "" }.into());
+            b.set_two_out(if *data == "two-out" { "Gemma 4 E4B for OpenCode" } else { "" }.into());
+            b.set_two_use(*data != "two-server");
+            b.set_two_turns(*data == "two-server");
+            b.set_two_quiet(5);
+            b.set_two_send("sooner".into());
+            b.set_two_wait(true);
+            b.set_two_lan(true);
+            b.set_two_lend(*data != "two-client");
+            b.set_two_paused(*data == "two-paused");
+            b.set_two_share(if *data == "two-server" { "some" } else { "all" }.into());
+            b.set_two_share_line(if *data == "two-server" { "3 of 7. New ones stay off" } else { "All, and any you add later" }.into());
+            b.set_two_list(ModelRc::new(VecModel::from(["Qwen4 35B", "Gemma 4 E4B", "Muse Glimmer 1.5", "A model with quite a long name of its own Q4_K_M", "Breeze", "Drama 3", "ComfyUI"].iter().enumerate()
+                .map(|(i, l)| PinInfo { key: (*l).into(), label: (*l).into(), on: *data != "two-server" || i < 3 }).collect::<Vec<_>>())));
+            b.set_two_tailnet(true);
             b.set_ext_folders(true);
             b.set_ext_hotspot(settings.ext("hotspot"));
+            let (line, state) = match *data {
+                "temp-ask" => ("Downloads PawnIO 2.2.0 (3.4 MB) and its modules (0.1 MB) from GitHub. The driver then starts with Windows, until you uninstall PawnIO.\nWindows asks for administrator approval once, for QwkTray's helper that reads the temperature. It runs only while QwkTray does.", "ask"),
+                "temp-on" => ("Read through PawnIO. Add CPU temp to the panel in Panel.", "here"),
+                _ => ("Read the processor's temperature with no other program open. Needs PawnIO, a small signed driver.", "none"),
+            };
+            b.set_ext_cputemp(state == "here");
+            b.set_cputemp_line(line.into());
+            b.set_cputemp_state(state.into());
+            b.set_cputemp_plain(state != "ask");
+            b.set_card_gb(12.0);
             let jan = r"C:\Users\you\AppData\Roaming\Jan\data\llamacpp\models";
             b.set_model_folders(ModelRc::new(VecModel::from(vec![PackInfo {
                 file: jan.into(), id: jan.into(), label: "Jan".into(), detail: format!("4 models · {jan}").into(), on: true, error: "".into(), image: 0,
             }])));
             b.set_jan_dir("".into());
             b.set_packs_dir(r"C:\Users\you\Qwen Launcher\extensions".into());
+            let row = |addon: &str, key: &str, title: &str, body: &str, on: bool| AddonRow { addon: addon.into(), key: key.into(), title: title.into(), body: body.into(), on, ..Default::default() };
+            b.set_addon_rows(ModelRc::new(VecModel::from(vec![
+                row("notes", "", "Notes 1.0", "Keeps notes on what ran when", true),
+                AddonRow { link: "http://my-pc.example.ts.net:7900".into(), ..row("notes", "share", "Open the notes from my devices", "Your Tailscale devices only", true) },
+                AddonRow { asks: true, ..row("lights", "", "Lights", r"Turn it on? It runs lights.exe as you, from C:\Users\you\QwkTray\addons\lights: like any program you start, it can read your files and use the network. Only turn on add-ons you trust.", true) },
+                AddonRow { broken: true, ..row("old", "", "old", "addon.json doesn't say what to run (\"run\").", false) },
+            ])));
             let pk = |id: &str, label: &str, detail: &str, on: bool, error: &str| PackInfo { file: format!("{id}.json").into(), id: id.into(), label: label.into(), detail: detail.into(), on, error: error.into(), image: match id { "comfyui" => 2, "swarmui" => 1, _ => 0 } };
             b.set_packs(ModelRc::new(VecModel::from(vec![
                 pk("breeze", "Breeze", "Fast English and Mandarin speech (Breeze-TTS-2.cpp)", true, ""),
@@ -5480,11 +6504,18 @@ mod snapshot {
             }
             let pw = pw_now;
             // a model's whole page
-            let ph = if *view == "full" && (*data == "lsel" || *tab == "get") { 2000 } else { ph };
+            let ph = if *view == "full" && *tab == "get" { 2000 } else { ph };
             window.set_size(slint::PhysicalSize::new(pw, ph));
             now.set(now.get() + Duration::from_millis(700));
             slint::platform::update_timers_and_animations();
             let mut buf = vec![slint::Rgb8Pixel::default(); (pw * ph) as usize];
+            // what's further down on the page: scrolled there
+            if *view == "full" && (data.starts_with("two") || *data == "lsel-b" || (*data == "bsel" && *light)) {
+                let position = slint::LogicalPosition::new(if *data == "lsel-b" { 900.0 } else { 450.0 }, 400.0);
+                window.dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -560.0 });
+                now.set(now.get() + Duration::from_millis(700));
+                slint::platform::update_timers_and_animations();
+            }
             window.request_redraw();
             window.draw_if_needed(|r| {
                 r.render(&mut buf, pw as usize);
@@ -5497,6 +6528,35 @@ mod snapshot {
             let bytes: Vec<u8> = buf.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
             enc.write_header().unwrap().write_image_data(&bytes).unwrap();
             println!("{name} {pw}x{ph}");
+            if *view == "full" && *data == "lsel" {
+                use slint::platform::{PointerEventButton, WindowEvent};
+                // the context slider: found by its knob's row, dragged from its left end to its middle, and let go
+                let picked: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
+                let p2 = picked.clone();
+                b.on_choose(move |k, v| p2.borrow_mut().push(format!("{k} {v}")));
+                let at = |x: f32, y: f32| slint::LogicalPosition::new(x, y);
+                let tick = || {
+                    now.set(now.get() + Duration::from_millis(50));
+                    slint::platform::update_timers_and_animations();
+                };
+                let mut found = None;
+                for y in (200..500).step_by(8) {
+                    let y = y as f32;
+                    window.dispatch_event(WindowEvent::PointerPressed { position: at(748.0, y), button: PointerEventButton::Left });
+                    window.dispatch_event(WindowEvent::PointerMoved { position: at(870.0, y) });
+                    tick();
+                    window.dispatch_event(WindowEvent::PointerReleased { position: at(870.0, y), button: PointerEventButton::Left });
+                    tick();
+                    if let Some(c) = picked.borrow_mut().drain(..).find_map(|c| c.strip_prefix("model-ctx llama:qwen4-q4km|").map(|v| v.to_string())) {
+                        found = Some((y, c));
+                        break;
+                    }
+                }
+                let ok = found.as_ref().is_some_and(|(_, c)| c.parse::<u32>().is_ok_and(|c| (16_384..=65_536).contains(&c) && ctxscale::stops(262_144).contains(&c)));
+                println!("slider-test: {} dragging the context slider to its middle: {found:?}", if ok { "ok  " } else { "FAIL" });
+                window.dispatch_event(WindowEvent::PointerExited);
+                b.on_choose(|_, _| ());
+            }
             if *view == "full" && *data == "msel" {
                 use slint::platform::{PointerEventButton, WindowEvent};
                 // New profile: a name and Enter, a name and Create, and Cancel
@@ -5522,12 +6582,12 @@ mod snapshot {
                 };
                 for (how, x) in [("Enter", 0.0), ("Create", 901.0), ("Cancel", 965.0), ("Create without a name", 901.0)] {
                     picked.borrow_mut().clear();
-                    click(916.0, 447.0);
+                    click(916.0, 528.0);
                     let asked = b.get_naming() == PRESET;
                     if how != "Create without a name" {
                         "fast".chars().for_each(|c| key(c.to_string().into()));
                     }
-                    if x == 0.0 { key(slint::platform::Key::Return.into()) } else { click(x, 473.0) }
+                    if x == 0.0 { key(slint::platform::Key::Return.into()) } else { click(x, 554.0) }
                     let want = if matches!(how, "Enter" | "Create") { vec![format!("setup-save {PRESET}|fast")] } else { vec![] };
                     let ok = asked && *picked.borrow() == want && b.get_naming().is_empty() == (how != "Create without a name");
                     println!("click-test: {} New profile, {how}: {}", if ok { "ok    " } else { "FAIL  " }, picked.borrow().join(", "));
@@ -5642,6 +6702,16 @@ mod tests {
     #[test]
     fn model_menu_folders_keep_order_and_mark_the_model_in_use() {
         let m = |name: &str, group: &str| ModelInfo { name: name.into(), label: name.into(), group: group.into(), ..Default::default() };
+        let mut s = Settings::default();
+        let mut sorted = |by: &str| {
+            s.model_sort = by.into();
+            let mut v = vec![ModelInfo { mem_base: 9.0, ctx: 8192, ..m("beta", "") }, ModelInfo { default_ctx: 65536, ..m("Alpha", "") }, ModelInfo { mem_base: 20.0, ctx: 32768, ..m("gamma", "") }];
+            sort_models(&mut v, &s);
+            v.iter().map(|m| m.name.to_string()).collect::<Vec<_>>().join(" ")
+        };
+        for (by, order) in [("", "beta Alpha gamma"), ("name", "Alpha beta gamma"), ("-name", "gamma beta Alpha"), ("context", "Alpha gamma beta"), ("size", "gamma beta Alpha"), ("-size", "beta gamma Alpha"), ("speed", "beta Alpha gamma")] {
+            assert_eq!(sorted(by), order, "{by}: what isn't known goes last");
+        }
         let rows = vec![m("qwen4-35b", "Strata"), m("qwen4-strata", "Strata"), m("llama:nemotron", "llama.cpp"), m("llama:e2b", "Jan"),
                         m("llama:12b", "Jan"), m("llama:muse", "Coding")];
         let homes: Vec<String> = ["Strata", "llama.cpp", "Jan"].map(String::from).to_vec();
