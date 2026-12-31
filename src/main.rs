@@ -5397,6 +5397,27 @@ fn show_list(a: &mut App, folder: &str, y: f32) {
         win::stack_panel(h as _, None);
     }
     a.list_on = true;
+    #[cfg(unix)]
+    if let Some(w) = a.list.as_ref().filter(|_| h == 0) {
+        // (made only after this returns, like the panel's)
+        let weak = w.as_weak();
+        let _ = slint::spawn_local(async move {
+            let Some(w) = weak.upgrade() else { return };
+            if w.window().winit_window().await.is_ok() {
+                later(|a| {
+                    let h = a.list.as_ref().map(|w| hwnd_of(w)).unwrap_or(0);
+                    if a.list_on && h != 0 {
+                        win::style_flyout(h);
+                        place_list(a);
+                        win::stack_panel(h, None);
+                        if list_took_over(a) {
+                            to_front(hwnd_of(&a.ui));
+                        }
+                    }
+                });
+            }
+        });
+    }
 }
 
 fn place_list(a: &mut App) {
