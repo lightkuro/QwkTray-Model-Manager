@@ -38,8 +38,11 @@ Name: "chat"; Description: "QwkChat (chat window for those models)"; Types: full
 
 [Files]
 Source: "{#TrayDir}\target\public\release\QwkTray.exe"; DestDir: "{app}"; Components: tray; Flags: ignoreversion
+Source: "{#TrayDir}\target\public\release\QwkTemp.exe"; DestDir: "{app}"; Components: tray; Flags: ignoreversion
 Source: "{#TrayDir}\LICENSE"; DestDir: "{app}"; Components: tray
 Source: "{#TrayDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Components: tray
+; the same pages the gateway gives out, as files
+Source: "{#TrayDir}\docs\*.md"; DestDir: "{app}\docs"; Components: tray; Flags: ignoreversion
 Source: "{#ChatDir}\target\public\release\QwkChat.exe"; DestDir: "{app}"; Components: chat; Flags: ignoreversion
 Source: "{#ChatDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; DestName: "THIRD-PARTY-NOTICES-QwkChat.txt"; Components: chat
 
@@ -57,7 +60,11 @@ Filename: "{app}\QwkTray.exe"; Flags: nowait skipifnotsilent
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Command: String;
+  Code: Integer;
 begin
+  // the CPU temperature helper, if it was set up: it's in Program Files, so Windows asks for approval
+  if (Step = usUninstall) and FileExists(ExpandConstant('{commonpf64}\QwkTray\CPU temperature\QwkTemp.exe')) then
+    ShellExec('runas', ExpandConstant('{app}\QwkTemp.exe'), '--remove', '', SW_HIDE, ewWaitUntilTerminated, Code);
   if Step <> usPostUninstall then
     exit;
   if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'QwkTray', Command) then

@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::LlamaModel;
+use crate::engine::{self, Engine, Own, Tools};
+use crate::gateway;
 use crate::strata::{self, Server};
-use crate::{gateway, llama};
 
 pub const CTX: u32 = 8192;
 
@@ -29,7 +30,8 @@ pub struct Tested {
 
 #[derive(Clone)]
 pub enum Model {
-    Llama(LlamaModel),
+    /// one the tray starts itself
+    Own(Own),
     /// its launch file, `<name>.json`
     Strata { name: String, port: u16, launch: PathBuf },
 }
@@ -37,29 +39,24 @@ pub enum Model {
 impl Model {
     fn port(&self) -> u16 {
         match self {
-            Model::Llama(m) => m.port,
+            Model::Own(m) => m.port(),
             Model::Strata { port, .. } => *port,
         }
     }
     fn health(&self) -> Server {
         match self {
-            Model::Llama(m) => llama::health(m.port),
+            Model::Own(m) => m.health(),
             Model::Strata { port, .. } => strata::health(*port),
         }
     }
 }
 
-/// Where the programs are.
-#[derive(Clone)]
-pub struct Tools {
-    pub strata: PathBuf,
-    pub llama_dir: PathBuf,
-    pub log_dir: PathBuf,
-}
-
 /// What besides the context makes a model faster or slower.
-pub fn setup_of(m: &LlamaModel) -> String {
-    format!("{}|{}|{}", m.cpu_moe, m.cpu_moe_layers, m.args.join(" "))
+pub fn setup_of(m: &Own) -> String {
+    match m {
+        Own::Llama(LlamaModel { cpu_moe, cpu_moe_layers, args, .. }) => format!("{cpu_moe}|{cpu_moe_layers}|{}", args.join(" ")),
+        Own::Basalt(m) => format!("{}|{}|{}|{}", m.kv, m.drafter, m.vision, Value::Object(m.options.clone())),
+    }
 }
 
 /// Test `model` (tokens a second). `running`: the model that's up now; it's stopped first and stays stopped.
@@ -81,7 +78,7 @@ pub fn run(t: &Tools, model: &Model, running: Option<&Model>) -> Result<f64, Str
 
 fn stop(t: &Tools, m: &Model) -> Result<(), String> {
     match m {
-        Model::Llama(m) => llama::stop(&t.log_dir, &m.name, m.port),
+        Model::Own(m) => m.stop(&t.log_dir),
         Model::Strata { name, port, .. } => {
             let (ok, last) = strata::run(&t.strata, &["launch", "--stop", "--preset", name], &t.log_dir, "stop");
             if ok || strata::health(*port) == Server::Down { Ok(()) } else { Err(last) }
@@ -91,13 +88,13 @@ fn stop(t: &Tools, m: &Model) -> Result<(), String> {
 
 fn start(t: &Tools, m: &Model) -> Result<(), String> {
     match m {
-        Model::Llama(m) => {
-            llama::start(&t.llama_dir, &LlamaModel { ctx: CTX, ..m.clone() }, &t.log_dir)?;
+        Model::Own(m) => {
+            m.clone().with_ctx(CTX).start(t)?;
             let until = Instant::now() + Duration::from_secs(300);
             while Instant::now() < until {
-                match llama::health(m.port) {
+                match m.health() {
                     Server::Ready => return Ok(()),
-                    Server::Down => return Err("llama-server stopped while loading".into()),
+                    Server::Down => return Err(format!("{} stopped while loading", m.engine().name())),
                     Server::Unloaded => std::thread::sleep(Duration::from_millis(300)),
                 }
             }
@@ -121,10 +118,13 @@ fn measure(m: &Model) -> Result<f64, String> {
 }
 
 fn say(m: &Model, tokens: u32) -> Result<f64, String> {
-    let ask = json!({
+    let mut ask = json!({
         "messages": [{ "role": "user", "content": "Explain in plain words, in about 400 words, how a bicycle stays upright and how its gears work." }],
         "max_tokens": tokens, "temperature": 0.7, "stream": false, "cache_prompt": false,
     });
+    if let Model::Own(o @ Own::Basalt(_)) = m {
+        ask["model"] = json!(o.name()); // it answers to that name only
+    }
     let (code, body) = gateway::fetch(m.port(), "POST", "/v1/chat/completions", Some(ask.to_string().as_bytes()), Duration::from_secs(240))
         .ok_or("it didn't answer")?;
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -132,8 +132,8 @@ fn say(m: &Model, tokens: u32) -> Result<f64, String> {
         return Err(v["error"]["message"].as_str().map(|e| e.chars().take(160).collect()).unwrap_or(format!("HTTP {code}")));
     }
     let speed = match m {
-        Model::Llama(_) => v["timings"]["predicted_per_second"].as_f64(),
-        Model::Strata { port, .. } => strata::metrics(*port).and_then(|m| m.requests.first().and_then(|r| r.decode_tok_s)),
+        Model::Own(Own::Llama(_)) => v["timings"]["predicted_per_second"].as_f64(),
+        _ => strata::metrics(m.port()).and_then(|m| m.requests.first().and_then(|r| r.decode_tok_s)),
     };
     speed.filter(|s| s.is_finite() && *s > 0.0).ok_or("it didn't say how fast it was".into())
 }
@@ -160,7 +160,8 @@ impl Kept {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let what = match m {
-            Model::Llama(m) => json!({ "llama": m.name, "port": m.port }),
+            // ("llama", "basalt": its name)
+            Model::Own(m) => json!({ m.engine().key(): m.name(), "port": m.port() }),
             Model::Strata { name, port, launch } => {
                 for (i, f) in strata_files(launch).iter().enumerate().filter(|(_, f)| f.is_file()) {
                     std::fs::copy(f, dir.join(format!("{i}.copy"))).map_err(|e| format!("couldn't copy {}: {e}", f.display()))?;
@@ -194,8 +195,9 @@ pub fn recover(t: &Tools) {
     let Some(what) = std::fs::read_to_string(dir.join("what.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
     crate::log("a speed test was cut short: putting things back");
     let port = what["port"].as_u64().unwrap_or(0) as u16;
-    if let Some(name) = what["llama"].as_str() {
-        let _ = llama::stop(&t.log_dir, name, port);
+    let own = [Engine::Llama, Engine::Basalt].into_iter().find_map(|e| Some((e, what[e.key()].as_str()?)));
+    if let Some((e, name)) = own {
+        let _ = engine::stop(e, name, port, &t.log_dir);
     } else if let (Some(name), true) = (what["strata"].as_str(), strata::health(port) != Server::Down) {
         let _ = strata::run(&t.strata, &["launch", "--stop", "--preset", name], &t.log_dir, "stop");
     }
@@ -218,7 +220,7 @@ mod tests {
         let before = |f: &Path, t: &str| std::fs::write(f, t).unwrap();
         before(&launch, "{\"a\":1}");
         before(&choices, "{\"context\":262144}");
-        let t = Tools { strata: "none".into(), llama_dir: "none".into(), log_dir: dir.join("logs") };
+        let t = Tools { strata: "none".into(), llama_dir: "none".into(), basalt_dir: "none".into(), think: Default::default(), log_dir: dir.join("logs") };
         let m = Model::Strata { name: "my.model".into(), port: 1, launch: launch.clone() };
         let kept = Kept::keep(&t, &m).unwrap();
         before(&choices, "{\"context\":8192}");
@@ -247,7 +249,7 @@ mod tests {
         let before = read();
         let log_dir = std::env::temp_dir().join("qwktray speed live");
         std::fs::create_dir_all(&log_dir).unwrap();
-        let t = Tools { strata: local.join(r"Strata\terminal\current\bin\strata.cmd"), llama_dir: "none".into(), log_dir };
+        let t = Tools { strata: local.join(r"Strata\terminal\current\bin\strata.cmd"), llama_dir: "none".into(), basalt_dir: "none".into(), think: Default::default(), log_dir };
         let m = Model::Strata { name, port: 8080, launch: launch.clone() };
         let r = run(&t, &m, None);
         println!("speed: {r:?}; files as before: {}; server: {:?}", read() == before, m.health());

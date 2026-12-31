@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{LLAMA_PREFIX, Settings};
+use crate::config::{BASALT_PREFIX, LLAMA_PREFIX, Settings};
+use crate::engine::{Engine, plain};
 
 /// One saved way to run a model. Strata models only have a context; the rest is llama.cpp's.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -37,6 +38,7 @@ impl Settings {
                 cpu_moe_layers: m.cpu_moe_layers,
                 args: m.args.clone(),
             }),
+            None if Engine::of(id) == Engine::Basalt => None, // its profiles are entries of their own
             None => Some(Setup { ctx: self.model_ctx.get(id).copied().unwrap_or(ctx), ..Default::default() }),
         }
     }
@@ -73,6 +75,7 @@ impl Settings {
                 }
                 m.gpu_layers = s.gpu_layers.unwrap_or(m.gpu_layers);
             }
+            None if Engine::of(id) == Engine::Basalt => return false,
             None => {
                 self.model_ctx.insert(id.to_string(), s.ctx);
             }
@@ -83,36 +86,58 @@ impl Settings {
     /// Another entry for the same file, with settings of its own from here on. Returns its id. It takes no disk space.
     pub fn copy_model(&mut self, id: &str, name: &str) -> Option<String> {
         let label: String = name.trim().chars().take(60).collect();
-        let at = self.llama_models.iter().position(|m| Some(m.name.as_str()) == id.strip_prefix(LLAMA_PREFIX))?;
+        let engine = Engine::of(id);
+        let at = match engine {
+            Engine::Strata => return None,
+            Engine::Llama => self.llama_models.iter().position(|m| m.name == plain(id))?,
+            Engine::Basalt => self.basalt_models.iter().position(|m| m.name == plain(id))?,
+        };
         // what apps ask for: letters, digits and . _ - only
         let plain: String = label.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
         let plain = plain.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
         if plain.is_empty() {
             return None;
         }
-        let taken = |n: &str| self.llama_models.iter().any(|m| m.name.eq_ignore_ascii_case(n));
+        let taken = |n: &str| match engine {
+            Engine::Basalt => self.basalt_models.iter().any(|m| m.name.eq_ignore_ascii_case(n)),
+            _ => self.llama_models.iter().any(|m| m.name.eq_ignore_ascii_case(n)),
+        };
         let name = std::iter::once(plain.clone()).chain((2..).map(|i| format!("{plain}-{i}"))).find(|n| !taken(n))?;
-        let port = (8081..).find(|p| !self.llama_models.iter().any(|m| m.port == *p))?;
-        let copy = crate::config::LlamaModel { name: name.clone(), port, ..self.llama_models[at].clone() };
-        self.llama_models.insert(at + 1, copy);
-        let new = format!("{LLAMA_PREFIX}{name}");
+        let new = if engine == Engine::Basalt {
+            let copy = crate::config::BasaltModel { name: name.clone(), port: self.free_port(8110), ..self.basalt_models[at].clone() };
+            self.basalt_models.insert(at + 1, copy);
+            format!("{BASALT_PREFIX}{name}")
+        } else {
+            let copy = crate::config::LlamaModel { name: name.clone(), port: self.free_port(8081), ..self.llama_models[at].clone() };
+            self.llama_models.insert(at + 1, copy);
+            format!("{LLAMA_PREFIX}{name}")
+        };
         if label != name {
             self.model_names.insert(new.clone(), label);
         }
         Some(new)
     }
 
-    /// Take a llama.cpp model off the list, with what was kept for it. The file stays.
+    /// Take a llama.cpp or Basalt model off the list, with what was kept for it. The file stays.
     pub fn remove_model(&mut self, id: &str) {
-        let Some(at) = self.llama_models.iter().position(|m| Some(m.name.as_str()) == id.strip_prefix(LLAMA_PREFIX)) else { return };
-        let m = self.llama_models.remove(at);
-        // from a model folder: the next rescan leaves it out, rather than bringing it back (not while a copy uses the file)
-        if !m.source.is_empty() && !self.llama_models.iter().any(|o| o.gguf == m.gguf) {
-            self.folder_skip.push(m.gguf);
+        if Engine::of(id) == Engine::Basalt {
+            let Some(at) = self.basalt_models.iter().position(|m| m.name == plain(id)) else { return };
+            self.basalt_models.remove(at);
+        } else {
+            let Some(at) = self.llama_models.iter().position(|m| Some(m.name.as_str()) == id.strip_prefix(LLAMA_PREFIX)) else { return };
+            let m = self.llama_models.remove(at);
+            // from a model folder: the next rescan leaves it out, rather than bringing it back (not while a copy uses the file)
+            if !m.source.is_empty() && !self.llama_models.iter().any(|o| o.gguf == m.gguf) {
+                self.folder_skip.push(m.gguf);
+            }
         }
         self.model_names.remove(id);
         self.setups.remove(id);
         self.speed_tests.remove(id);
+        self.last_speeds.remove(id);
+        if let Some(l) = &mut self.two_only {
+            l.retain(|m| m != id);
+        }
         self.hidden_models.retain(|h| h != id);
         self.pinned_models.retain(|h| h != id);
     }
@@ -273,5 +298,20 @@ mod tests {
         assert!((s.load_secs["loading|m"] - 30.0).abs() < 0.01);
         s.learn_time("loading|m", 5000.0);
         assert!((s.load_secs["loading|m"] - 30.0).abs() < 0.01, "a PC that slept isn't a load time");
+    }
+
+    #[test]
+    fn a_basalt_model_is_copied_and_removed() {
+        use crate::config::BasaltModel;
+        let mut s = Settings::default();
+        s.basalt_models = vec![BasaltModel { name: "m".into(), file: "m.basalt".into(), port: 8110, kv: "compact".into(), ..Default::default() }];
+        s.llama_models = vec![LlamaModel { name: "m".into(), port: 8111, ..Default::default() }];
+        assert_eq!(s.copy_model("basalt:m", "m").as_deref(), Some("basalt:m-2"));
+        assert_eq!((s.basalt_models[1].port, s.basalt_models[1].kv.as_str(), s.llama_models.len()), (8112, "compact", 1), "a port nothing else has");
+        assert!(!s.save_setup("basalt:m", "fast", 0) && s.model_ctx.is_empty());
+        s.model_names.insert("basalt:m".into(), "Mine".into());
+        s.remove_model("basalt:m");
+        assert_eq!((s.basalt_models.len(), s.llama_models.len()), (1, 1));
+        assert!(!s.model_names.contains_key("basalt:m") && s.model_names.contains_key("basalt:m-2"), "the copy keeps its own name");
     }
 }

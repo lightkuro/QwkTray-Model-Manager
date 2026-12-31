@@ -11,7 +11,7 @@ A Windows tray app that runs AI models on your own PC and shares them between yo
 
 ## Light on your PC
 
-QwkTray itself uses around **16 MB of memory**, with almost no CPU usage normally. It's a native app written in Rust, in a single 14 MB program. The models and the programs that run them use their own memory on top.
+QwkTray itself uses around **16 MB of memory**, with almost no CPU usage normally. It's a native app written in Rust, in a 16 MB program. The models and the programs that run them use their own memory on top.
 
 LM Studio uses [around 700 MB](https://techfuelhq.com/self-hosted/ollama-vs-lm-studio-rtx-5080-2026/) with no model loaded. QwkTray leaves more memory and performance for your models, especially on consumer setups, where resources are tight.
 
@@ -21,10 +21,12 @@ LM Studio uses [around 700 MB](https://techfuelhq.com/self-hosted/ollama-vs-lm-s
 - **Start, stop, load and unload** from the panel or the tray icon.
 - **One address for every model:** OpenAI-compatible, and it answers Ollama apps too.
 - **Takes turns on the graphics card:** models are unloaded to make room, and an answer in progress is never cut off.
+- **A default model:** it waits loaded, on standby or not at all while nothing else runs, and comes back after another model was used.
 - **Get a model:** pick one that suits your PC, or paste a Hugging Face link.
 - **Pictures and voice:** connect ComfyUI, SwarmUI or an OpenAI-compatible image app, or add speech model packs.
 - **Claude tools:** optionally let Claude Desktop or Claude Code make speech and pictures with your local models.
 - **Sharing:** off by default. Turn it on for your Tailscale devices or your local network.
+- **Multi-device sharing (experimental):** pair a second PC with QwkTray. One can run the other's requests, or both share the work. Off by default, and encrypted.
 
 A small widget can stay on screen instead of the whole panel:
 
@@ -34,13 +36,17 @@ A small widget can stay on screen instead of the whole panel:
 
 <img src="docs/images/models.png" width="700" alt="The Models settings page">
 
-### Get a model
+### Installs
 
-<img src="docs/images/get-a-model.png" width="700" alt="The Get a model page">
+<img src="docs/images/get-a-model.png" width="700" alt="The Installs page">
 
 ### Connect your apps
 
 <img src="docs/images/connections.png" width="700" alt="The Connections settings page">
+
+### Share the work between two PCs (experimental)
+
+<img src="docs/images/multi-device.png" width="700" alt="The Multi-device settings page">
 
 ### Arrange the panel your way
 
@@ -49,8 +55,8 @@ A small widget can stay on screen instead of the whole panel:
 ## What you need
 
 - Windows. It's made on Windows 11.
-- A graphics card. NVIDIA is what it's made for; "Get a model" uses llama.cpp's Vulkan build on other cards.
-- Something to run models with: [llama.cpp](https://github.com/ggml-org/llama.cpp) for GGUF files, or [Strata](https://github.com/Niko1221/Strata) for bigger models. "Get a model" can set these up for you.
+- A graphics card. NVIDIA is what it's made for; the Installs page uses llama.cpp's Vulkan build on other cards.
+- Something to run models with: [llama.cpp](https://github.com/ggml-org/llama.cpp) for GGUF files, or [Strata](https://github.com/Niko1221/Strata) for bigger models. Settings › Installs can set these up for you. [Basalt](https://github.com/jesdga95/basalt) works too, if you have it.
 
 ## Download
 
@@ -68,11 +74,7 @@ cargo build --release
 
 The app is `target\release\QwkTray.exe`. Put it in a folder of its own, because it keeps its settings and logs beside itself.
 
-To share a program you built, use `tools\release.ps1` (PowerShell 7). It keeps your Windows user name and folders out of it. `python tools\third_party_notices.py` updates the [license notices](THIRD-PARTY-NOTICES.txt) that go with it.
-
-`installer\build.ps1` makes the installer. It needs [Inno Setup](https://jrsoftware.org/isinfo.php) and [QwkChat's source](https://github.com/lightkuro/QwkChat-Multimodal) in a folder beside this one.
-
-To publish a release, raise the version in `Cargo.toml`, run `installer\build.ps1` and attach the three files it makes: `QwkSetup.exe`, `latest.json` and `latest.json.sig`. **Settings › General › Updates** only installs what was signed with the release key (`installer\new-key.ps1`), so a fork needs its own key and address in `src/update.rs`.
+Tests, a build you can share, the installer and releases: [docs/building.md](docs/building.md). How the code fits together: [docs/how-it-works.md](docs/how-it-works.md).
 
 ## First run
 
@@ -82,13 +84,13 @@ A fresh install looks for nothing until you say what it may look for. Pick those
 http://127.0.0.1:8090/v1
 ```
 
-The app has a built-in guide, also in [docs/guide.md](docs/guide.md). Writing an app that uses the gateway? See [docs/gateway.md](docs/gateway.md).
+The app has a built-in guide. [All the docs](docs/README.md) also cover fixing problems, the settings file and the gateway for app makers. They come with the app, as Markdown that you can give to an LLM.
 
 ## Privacy and safety
 
 - Models run on your PC. QwkTray goes online when you ask it to download something or to check for updates.
 - The log notes which app asked which model and when, never what was said.
-- The gateway has no password. Sharing on your local network lets anyone on that network use your models.
+- The gateway has no password. Sharing on your local network lets anyone on that network use everything the gateway offers: your models, loading and unloading them, and ComfyUI if you connected it.
 
 ## QwkChat
 

@@ -2,7 +2,7 @@
 //! makes room on the GPU (see residency.rs), loads that model, and forwards the request to its server untouched,
 //! streaming the answer back.
 //!
-//! - text: /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings -> Strata or llama-server
+//! - text: /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings -> Strata, llama-server or Basalt
 //! - voice: /v1/audio/speech -> breeze-server or audiocpp_server (Drama 3)
 //! - images: /v1/images/generations -> ComfyUI, by filling a workflow template; /comfy/... -> ComfyUI's own API
 //! - GET /v1/models; POST /x/lease, /x/load, /x/unload for apps that need a model for a while
@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::pictures;
-use crate::config::{Service, Settings};
+use crate::config::{Rest, Service, Settings};
+use crate::engine::{Engine, plain};
 use crate::image_apps;
 use crate::jobs::{self, Job};
 use crate::residency::{self, Policy, Room, Unit};
@@ -39,12 +40,43 @@ pub struct TextModel {
     /// all it takes in RAM, told to apps (`ram` is what the planner sets aside for it)
     pub ram_all: f64,
     pub large: bool,
-    /// strata | llama
+    /// strata | llama | basalt
     pub backend: String,
     /// the context it runs with (0: unknown)
     pub ctx: u32,
     /// other names apps use for it (Strata's own model name, e.g. qwen4-35b-a3b-custom)
     pub aliases: Vec<String>,
+    pub cost: CtxCost,
+}
+
+/// What a model takes on the card at a context (GB), and the most it was made for. All 0: not known, or (Strata) it fits
+/// itself into VRAM and RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CtxCost {
+    pub base: f64,
+    /// per 1K tokens: of the layers that keep the whole context, and of the sliding-window ones (up to their window)
+    pub full: f64,
+    pub swa: f64,
+    pub window: u32,
+    pub max: u32,
+}
+
+impl CtxCost {
+    fn vram_at(&self, ctx: u32) -> Option<f64> {
+        (self.base > 0.0).then(|| self.base + (self.full * ctx as f64 + self.swa * ctx.min(self.window) as f64) / 1024.0)
+    }
+
+    /// The largest whole-K context that stays within `room`.
+    fn fits(&self, room: f64) -> Option<u32> {
+        let top = if self.max > 0 { self.max } else { 1 << 20 } / 1024;
+        self.vram_at(0)?;
+        let (mut lo, mut hi) = (0, top);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.vram_at(mid * 1024)? <= room { lo = mid } else { hi = mid - 1 }
+        }
+        Some(lo * 1024)
+    }
 }
 
 /// The panel's side of the text model: which one is current and how it's doing.
@@ -52,11 +84,63 @@ pub struct TextModel {
 pub struct TextState {
     pub current: String,
     pub port: u16,
-    pub llama: bool,
+    /// who runs it
+    pub engine: Engine,
     pub health: Option<Server>,
     /// the panel is starting / stopping / switching something
     pub busy: bool,
+    /// why its last start failed ("": it didn't)
+    pub failed: String,
+    /// when its own server last answered something, from the regular check (apps may ask it directly)
+    pub used: Option<Instant>,
+    /// the context it runs (or is being started) with, which an app may have asked for (0: off, or not known)
+    pub ctx: u32,
+    /// Strata was started to unload it when idle
+    pub naps: bool,
     pub models: Vec<TextModel>,
+}
+
+impl TextState {
+    /// Why its last start failed, to put after a sentence.
+    fn why(&self) -> String {
+        if self.failed.is_empty() { String::new() } else { format!(": {}", self.failed) }
+    }
+}
+
+/// A message for apps, which may be on other devices: files by their names, without the folders they're in.
+pub fn without_folders(text: &str) -> String {
+    let b = text.as_bytes();
+    // a drive's letter and what follows it. Its bytes are never part of a longer character, so cutting there is fine
+    let drive = |i: usize| b[i].is_ascii_alphabetic() && b.get(i + 1..i + 3) == Some(b":\\".as_slice());
+    let (mut out, mut done, mut i) = (String::new(), 0, 0);
+    while i < b.len() {
+        if !drive(i) {
+            i += 1;
+            continue;
+        }
+        // on to the last \ before something no path has, or the next path
+        let end = (i + 2..b.len()).find(|&j| b":\n\"'<>|".contains(&b[j]) || drive(j)).unwrap_or(b.len());
+        let last = text[..end].rfind('\\').unwrap_or(i + 2);
+        out += &text[done..i];
+        (done, i) = (last + 1, end.max(last + 1));
+    }
+    out + &text[done..]
+}
+
+/// A server that was started, and is down for this long, has ended.
+const ENDED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Why the default text model isn't brought back yet.
+#[derive(Default)]
+struct Away {
+    /// the user unloaded or stopped it (or it couldn't load): it waits until a text model is asked for again
+    parked: bool,
+    /// an app freed it then
+    freed: Option<Instant>,
+    /// it's coming back now
+    coming: bool,
+    /// asked the panel for a step towards standby or offline
+    resting: bool,
 }
 
 /// What the gateway asks the panel to do with the text model.
@@ -65,12 +149,25 @@ pub enum TextCmd {
     Start,
     Switch(String),
     Unload,
+    /// one step towards how the default model waits: stop what runs, pick it, start its server without the model
+    Rest(String),
+    /// run this model with this context, for that app: until it's unloaded, and without changing the user's setting
+    Context(String, u32, String),
+}
+
+/// Two context sizes that are the same for our purposes: servers round them up a little.
+fn near(a: u32, b: u32) -> bool {
+    a.abs_diff(b) < 1024
 }
 
 #[derive(Default)]
 struct Rt {
     inflight: usize,
     last_used: Option<Instant>,
+    /// not used yet: when the regular check first saw it
+    seen: Option<Instant>,
+    /// the same, by anyone but the other PC (partner.rs)
+    mine: Option<Instant>,
     /// being unloaded: new requests wait
     evicting: bool,
     /// ComfyUI ran something since the last /free
@@ -104,6 +201,10 @@ pub struct Ask {
     /// don't wait for a turn: fail and say who's using it
     pub no_wait: bool,
     pub est: Option<Est>,
+    /// a text model with this context (None: as it is)
+    pub ctx: Option<u32>,
+    /// `ctx` is the least it needs, not exactly what it wants (Ollama's num_ctx)
+    pub at_least: bool,
 }
 
 impl Ask {
@@ -139,9 +240,8 @@ pub struct Use {
 // inside this module: it uses the hub the way the routes here do
 #[path = "ollama.rs"]
 mod ollama;
-#[cfg(feature = "private")]
-#[path = "../private/app_pages.rs"]
-pub mod app_pages;
+#[path = "partner.rs"]
+pub mod partner;
 
 pub struct Hub {
     settings: Mutex<Settings>,
@@ -161,6 +261,7 @@ pub struct Hub {
     /// the model being loaded now ("" when none)
     loading: Mutex<String>,
     loading_cpu: Mutex<String>,
+    away: Mutex<Away>,
     /// apps that aren't closed before then, though nothing asks anything of them (someone has their page open)
     keep_open: Mutex<HashMap<String, Instant>>,
     queue: Mutex<Vec<Ticket>>,
@@ -182,6 +283,8 @@ pub struct Hub {
     /// each service's last state from that check, and when: lists reuse it (a server that isn't running takes Windows
     /// about a second to refuse, so asking every one live made each GET /v1/models take over a second)
     state_snap: Mutex<HashMap<String, (services::State, Instant)>>,
+    /// the other PC (multi-device sharing)
+    pub two: partner::Two,
     /// GGUF headers already read (path -> (modified time, metadata))
     gguf: Mutex<HashMap<PathBuf, (std::time::SystemTime, crate::gguf::Meta)>>,
 }
@@ -193,6 +296,8 @@ pub fn hub() -> Option<&'static Arc<Hub>> {
 }
 
 const LEASE_SECS: u64 = 120;
+/// An image app isn't closed for this long after someone's page of it was last used (`/x/apps/<id>/open`).
+const STAYS: Duration = Duration::from_secs(15 * 60);
 
 /// Start the gateway, listening on `settings.gateway_port` (0: no listener, the planner still runs).
 /// After `stop_all` it can start again: the same hub, new threads.
@@ -214,6 +319,7 @@ pub fn start(settings: Settings, log_dir: PathBuf, text_cmd: impl Fn(TextCmd) + 
             leases: Mutex::new(HashMap::new()),
             loading: Mutex::new(String::new()),
             loading_cpu: Mutex::new(String::new()),
+            away: Mutex::new(Away::default()),
             keep_open: Mutex::new(HashMap::new()),
             queue: Mutex::new(vec![]),
             tickets: AtomicU64::new(1),
@@ -228,6 +334,7 @@ pub fn start(settings: Settings, log_dir: PathBuf, text_cmd: impl Fn(TextCmd) + 
             snap: Mutex::new(vec![]),
             busy_snap: Mutex::new(vec![]),
             state_snap: Mutex::new(HashMap::new()),
+            two: Default::default(),
             gguf: Mutex::new(HashMap::new()),
         })
     });
@@ -244,6 +351,8 @@ pub fn start(settings: Settings, log_dir: PathBuf, text_cmd: impl Fn(TextCmd) + 
     let h = hub.clone();
     std::thread::spawn(move || tick_loop(h));
     let h = hub.clone();
+    std::thread::spawn(move || partner::run(h));
+    let h = hub.clone();
     std::thread::spawn(move || {
         while !h.stop.load(Ordering::Relaxed) {
             let mut busy = vec![];
@@ -257,7 +366,12 @@ pub fn start(settings: Settings, log_dir: PathBuf, text_cmd: impl Fn(TextCmd) + 
                         if st.busy {
                             busy.push(s.id.clone());
                             // used from its own window, perhaps: that counts as use too
-                            lock(&h.rt).entry(s.id.clone()).or_default().last_used = Some(Instant::now());
+                            let mut rt = lock(&h.rt);
+                            let r = rt.entry(s.id.clone()).or_default();
+                            r.last_used = Some(Instant::now());
+                            if !r.by.iter().any(|(a, u)| u.inflight > 0 && partner::is_guest(a)) {
+                                r.mine = r.last_used;
+                            }
                         } else if st.loaded {
                             lock(&h.rt).entry(s.id.clone()).or_default().last_used.get_or_insert_with(Instant::now);
                         }
@@ -333,6 +447,11 @@ impl Hub {
         *lock(&self.port)
     }
 
+    /// Does it take requests (not in "Keep offline")?
+    pub fn is_open(&self) -> bool {
+        !self.stop.load(Ordering::Relaxed) && self.port() != 0
+    }
+
     /// (service id, model loaded) from the last check, a few seconds old at most
     pub fn loaded_services(&self) -> Vec<(String, bool)> {
         lock(&self.snap).clone()
@@ -387,7 +506,21 @@ impl Hub {
     }
 
     pub fn set_text(&self, t: TextState) {
-        *lock(&self.text) = t;
+        let mut now = lock(&self.text);
+        // started or switched to here, by the user or an app: that's use, too
+        let came = t.health == Some(Server::Ready) && (now.health != t.health || now.current != t.current) && self.two.loading.load(Ordering::Relaxed) == 0;
+        let picked = !now.current.is_empty() && now.current != t.current && self.two.loading.load(Ordering::Relaxed) == 0;
+        let id = t.current.clone();
+        let direct = t.used;
+        *now = t;
+        drop(now);
+        if came || picked {
+            lock(&self.rt).entry(id).or_default().mine = Some(Instant::now());
+        } else if direct.is_some() {
+            let mut rt = lock(&self.rt);
+            let r = rt.entry(id).or_default();
+            r.mine = r.mine.max(direct);
+        }
     }
 
     fn services(&self) -> Vec<Service> {
@@ -433,7 +566,8 @@ impl Hub {
                 vram: t.vram,
                 ram: t.ram,
                 large: t.large,
-                policy: Policy::parse(settings.policy.get(&t.id).map(String::as_str)),
+                // (the default one makes room like any other: `bring_back` loads it again)
+                policy: match Policy::parse(settings.policy.get(&t.id).map(String::as_str)) { Policy::Keep => Policy::Auto, p => p },
                 loaded: t.id == text.current && text.health == Some(Server::Ready),
                 last_used: used(&t.id),
                 cpu: false,
@@ -466,6 +600,9 @@ impl Hub {
 
     /// Make room for `id`, load it, and count one request on it until the guard drops.
     pub fn acquire(self: &Arc<Self>, id: &str, ask: &Ask, alive: &dyn Fn() -> bool) -> Result<Guard, String> {
+        if self.sends_all(ask) {
+            return Err(format!("this PC is set to Client Only (Settings › Multi-device), so {id} doesn't run here"));
+        }
         if let Some(g) = self.join(id, ask) {
             return Ok(g);
         }
@@ -491,12 +628,19 @@ impl Hub {
         if let Some(g) = self.join(id, ask) {
             return Ok(g);
         }
+        let ctx = self.ctx_wanted(id, ask);
         for v in &self.plan(self.units(), id, ask)? {
+            if v == id {
+                continue; // it only starts again, below
+            }
             crate::log(&format!("gateway: unloading {v} to make room for {id}"));
             self.unload_now(v)?;
         }
         *lock(&self.loading) = id.to_string();
-        let r = self.load_now(id, ask.full);
+        let r = match ctx {
+            Some(c) => self.start_with(id, c, &ask.app).and_then(|_| self.load_now(id, ask.full)),
+            None => self.load_now(id, ask.full),
+        };
         lock(&self.loading).clear();
         r?;
         let mut rt = lock(&self.rt);
@@ -509,6 +653,58 @@ impl Hub {
         Ok(self.count(id, ask))
     }
 
+    /// The context a text model runs with now, or would when it's loaded.
+    fn ctx_now(&self, id: &str) -> u32 {
+        let t = lock(&self.text);
+        if t.current == id && t.ctx > 0 && !matches!(t.health, None | Some(Server::Down)) {
+            return t.ctx;
+        }
+        t.models.iter().find(|m| m.id == id).map_or(0, |m| m.ctx)
+    }
+
+    /// The context `id` has to be started again with for this request; None when it's fine as it is.
+    fn ctx_wanted(&self, id: &str, ask: &Ask) -> Option<u32> {
+        let want = ask.ctx.filter(|_| self.is_text(id))?;
+        let now = self.ctx_now(id);
+        (!near(now, want) && !(ask.at_least && now > want)).then_some(want)
+    }
+
+    /// May an app have this context? Err: the HTTP status, why not, and the largest that fits (if that's the reason).
+    fn ctx_allowed(&self, id: &str, want: u32) -> Result<(), (u16, String, Option<u32>)> {
+        if !lock(&self.settings).apps_ctx {
+            return Err((403, "the user turned off changing a model's context from apps".into(), None));
+        }
+        let Some(m) = lock(&self.text).models.iter().find(|m| m.id == id).cloned() else {
+            return Err((400, format!("{id} isn't a chat model: it has no context to set"), None));
+        };
+        if want < 1024 {
+            return Err((400, "ctx is in tokens: 1024 at least".into(), None));
+        }
+        if m.cost.max > 0 && want > m.cost.max {
+            return Err((400, format!("{id} was made for {} tokens at most", m.cost.max), None));
+        }
+        // the user's own size is always fine, whatever it takes
+        let room = self.room().vram;
+        if let (Some(v), true) = (m.cost.vram_at(want), want > m.ctx) {
+            if v > room {
+                let fits = m.cost.fits(room).unwrap_or(0).max(m.ctx);
+                return Err((409, format!("{want} tokens would take about {v:.1} GB of VRAM, and the card has {room:.1} GB for models: {fits} fits"), Some(fits)));
+            }
+        }
+        Ok(())
+    }
+
+    /// What Ollama's num_ctx asks for, as far as it can be had. It never makes a context smaller.
+    fn ctx_at_least(&self, id: &str, n: Option<u64>) -> Option<u32> {
+        let want = n.filter(|n| *n >= 1024)?.min(u32::MAX as u64) as u32;
+        let max = lock(&self.text).models.iter().find(|m| m.id == id)?.cost.max;
+        let want = if max > 0 { want.min(max) } else { want };
+        match self.ctx_allowed(id, want) {
+            Ok(()) => Some(want),
+            Err((_, _, fits)) => fits,
+        }
+    }
+
     /// Which loaded models must go before `id` loads. A workflow that needs more than the one loaded now counts as
     /// not loaded yet.
     fn plan(&self, mut units: Vec<Unit>, id: &str, ask: &Ask) -> Result<Vec<String>, String> {
@@ -517,15 +713,34 @@ impl Hub {
                 (u.vram, u.ram, u.large, u.loaded) = (e.vram, e.ram, e.large, false);
             }
         }
-        residency::plan(&units, id, self.room(), ask.by_request)
+        // another context: it's loaded again, so it's in its own way (and whoever uses it now finishes first)
+        let again = self.ctx_wanted(id, ask);
+        let mut itself = false;
+        if let (Some(c), Some(u)) = (again, units.iter_mut().find(|u| u.id == id)) {
+            itself = std::mem::replace(&mut u.loaded, false);
+            if let Some(v) = lock(&self.text).models.iter().find(|m| m.id == id).and_then(|m| m.cost.vram_at(c)) {
+                u.vram = v;
+            }
+        }
+        let mut out = residency::plan(&units, id, self.room(), ask.by_request)?;
+        if itself {
+            out.push(id.to_string());
+        }
+        Ok(out)
     }
 
     /// Count a request in.
     fn count(self: &Arc<Self>, id: &str, ask: &Ask) -> Guard {
+        if self.is_text(id) && !partner::is_guest(&ask.app) {
+            self.park(false);
+        }
         let mut rt = lock(&self.rt);
         let r = rt.entry(id.to_string()).or_default();
         r.inflight += 1;
         r.last_used = Some(Instant::now());
+        if !partner::is_guest(&ask.app) {
+            r.mine = r.last_used;
+        }
         if !ask.app.is_empty() {
             let u = r.by.entry(ask.app.clone()).or_default();
             u.inflight += 1;
@@ -536,10 +751,10 @@ impl Hub {
 
     /// Already loaded and not on its way out: count the request in, no need for the GPU lock.
     fn join(self: &Arc<Self>, id: &str, ask: &Ask) -> Option<Guard> {
-        if ask.full && self.is_text(id) && !lock(&self.text).llama && lock(&self.text).health != Some(Server::Ready) {
+        if ask.full && self.is_text(id) && !lock(&self.text).engine.ends() && lock(&self.text).health != Some(Server::Ready) {
             return None;
         }
-        if !self.units_loaded_quick(id) {
+        if !self.units_loaded_quick(id) || self.ctx_wanted(id, ask).is_some() {
             return None;
         }
         {
@@ -568,7 +783,9 @@ impl Hub {
     /// The apps in the way of loading `id` for this one, after waiting that long.
     fn blockers(&self, victims: &[String], app: &str, waited: Duration) -> Vec<String> {
         let cpu: Vec<String> = self.services().into_iter().filter(|s| s.on_cpu()).map(|s| s.id).collect();
-        let uses: HashMap<String, HashMap<String, AppUse>> = lock(&self.rt).iter().filter(|(k, _)| !cpu.contains(k)).map(|(k, r)| (k.clone(), r.by.clone())).collect();
+        let uses: HashMap<String, HashMap<String, AppUse>> = lock(&self.rt).iter().filter(|(k, _)| !cpu.contains(k))
+            // (nobody here waits for the other PC longer than the answer it's getting)
+            .map(|(k, r)| (k.clone(), r.by.iter().filter(|(a, u)| u.inflight > 0 || !partner::is_guest(a)).map(|(a, u)| (a.clone(), u.clone())).collect())).collect();
         let sessions: Vec<Session> = lock(&self.sessions).values().cloned().collect();
         turns::waits_for(app, victims, &uses, &sessions, self.rules(), waited, &|pid| crate::sys::proc_info(pid).is_some())
     }
@@ -657,7 +874,8 @@ impl Hub {
             Err(e) => return json!({ "model": id, "loaded": loaded, "can_load": false, "reason": e, "would_unload": [], "waits_for": [] }),
         };
         let waits_for = self.shown(self.blockers(&victims, &ask.app, Duration::ZERO));
-        let needs = self.units_from(true).into_iter().find(|u| u.id == id).map(|u| ask.est.map(|e| (e.vram, e.ram)).unwrap_or((u.vram, u.ram)));
+        let at = ask.ctx.and_then(|c| lock(&self.text).models.iter().find(|m| m.id == id).and_then(|m| m.cost.vram_at(c)));
+        let needs = self.units_from(true).into_iter().find(|u| u.id == id).map(|u| ask.est.map(|e| (e.vram, e.ram)).unwrap_or((at.unwrap_or(u.vram), u.ram)));
         let out: Vec<Value> = victims
             .iter()
             .map(|v| {
@@ -744,7 +962,7 @@ impl Hub {
             let ours = lock(&self.rt).get(id).map(|r| r.inflight).unwrap_or(0);
             let theirs = if self.is_text(id) {
                 let t = lock(&self.text).clone();
-                if t.llama { false } else { strata::metrics(t.port).map(|m| m.running > 0).unwrap_or(false) }
+                if t.engine == Engine::Llama { false } else { t.engine.metrics(t.port).map(|m| m.running > 0).unwrap_or(false) }
             } else {
                 self.service(id).map(|s| services::state(&s).busy).unwrap_or(false)
             };
@@ -760,7 +978,7 @@ impl Hub {
         self.wait_idle(id);
         let r = if self.is_text(id) {
             let t = lock(&self.text).clone();
-            if t.llama {
+            if t.engine.ends() {
                 (self.text_cmd)(TextCmd::Unload);
                 wait_for(Duration::from_secs(60), || lock(&self.text).health != Some(Server::Ready) && !lock(&self.text).busy);
                 Ok(())
@@ -788,7 +1006,7 @@ impl Hub {
         if self.is_text(id) {
             self.ensure_text(id)?;
             let t = lock(&self.text).clone();
-            if full && !t.llama && t.health != Some(Server::Ready) {
+            if full && !t.engine.ends() && t.health != Some(Server::Ready) {
                 strata::load(t.port).map_err(|e| format!("couldn't load {id}: {e}"))?;
                 lock(&self.text).health = Some(Server::Ready);
             }
@@ -799,11 +1017,32 @@ impl Hub {
         services::load(&s, &self.log_dir)
     }
 
+    /// Have a text model run with another context: its answers in progress finish, then its server starts again.
+    fn start_with(&self, id: &str, ctx: u32, app: &str) -> Result<(), String> {
+        crate::log(&format!("gateway: {id} with a context of {ctx} for {app}"));
+        if self.units_loaded_quick(id) {
+            self.wait_idle(id);
+        }
+        let done = |r: Result<(), String>| {
+            lock(&self.rt).entry(id.to_string()).or_default().evicting = false;
+            r
+        };
+        wait_for(Duration::from_secs(600), || !lock(&self.text).busy);
+        (self.text_cmd)(TextCmd::Context(id.to_string(), ctx, app.to_string()));
+        let took = || { let t = lock(&self.text); t.current == id && near(t.ctx, ctx) };
+        if !wait_for(Duration::from_secs(30), took) {
+            return done(Err(format!("couldn't start {id} with a context of {ctx}")));
+        }
+        wait_for(Duration::from_secs(600), || !lock(&self.text).busy);
+        let t = lock(&self.text).clone();
+        done(if t.health == Some(Server::Down) || !t.failed.is_empty() { Err(format!("{id} didn't start with a context of {ctx}{}", t.why())) } else { Ok(()) })
+    }
+
     /// The text model `id` is current and its server is up (Strata loads the model with the request itself).
     fn ensure_text(&self, id: &str) -> Result<(), String> {
         let ready_or_up = |t: &TextState| match t.health {
             Some(Server::Ready) => true,
-            Some(Server::Unloaded) => !t.llama,
+            Some(Server::Unloaded) => !t.engine.ends(),
             _ => false,
         };
         let t = lock(&self.text).clone();
@@ -811,6 +1050,8 @@ impl Hub {
             return Ok(());
         }
         if t.current != id {
+            // (the panel does one step at a time, and wouldn't take this one during another)
+            wait_for(Duration::from_secs(600), || !lock(&self.text).busy);
             crate::log(&format!("gateway: switching the text model to {id}"));
             (self.text_cmd)(TextCmd::Switch(id.to_string()));
             if !wait_for(Duration::from_secs(30), || lock(&self.text).current == id) {
@@ -824,16 +1065,137 @@ impl Hub {
             wait_for(Duration::from_secs(5), || lock(&self.text).busy);
             wait_for(Duration::from_secs(600), || !lock(&self.text).busy);
         }
-        if wait_for(Duration::from_secs(600), || ready_or_up(&lock(&self.text))) {
-            Ok(())
-        } else {
-            Err(format!("{id} didn't start"))
+        // still loading, or the start failed: the app hears that at once
+        let mut down = None;
+        wait_for(Duration::from_secs(600), || {
+            let t = lock(&self.text);
+            if ready_or_up(&t) {
+                return true;
+            }
+            if t.busy || t.health != Some(Server::Down) {
+                down = None;
+            } else {
+                down.get_or_insert_with(Instant::now);
+            }
+            !t.busy && !t.failed.is_empty() || down.is_some_and(|d| d.elapsed() > ENDED)
+        });
+        let t = lock(&self.text);
+        if ready_or_up(&t) { Ok(()) } else { Err(format!("{id} didn't start{}", t.why())) }
+    }
+
+    /// How long nothing used it; never used: since the first time this was asked (that isn't use: `last_used` stays empty).
+    fn unused_for(&self, id: &str) -> Duration {
+        let mut rt = lock(&self.rt);
+        let r = rt.entry(id.to_string()).or_default();
+        let seen = *r.seen.get_or_insert_with(Instant::now);
+        if r.inflight > 0 { Duration::ZERO } else { r.last_used.unwrap_or(seen).elapsed() }
+    }
+
+    /// The user unloaded or stopped the text model: the default one stays away, until one is asked for again.
+    pub fn park(&self, on: bool) {
+        lock(&self.away).parked = on;
+    }
+
+    /// The default text model is being loaded again by itself (nobody needs a notification for that).
+    pub fn coming_back(&self) -> bool {
+        lock(&self.away).coming
+    }
+
+    /// Load the default text model again, once no other model was used for a while. Not beside a full-screen program,
+    /// or when other programs left too little of the card. The caller holds the GPU decision.
+    fn bring_back(&self, units: &[Unit]) {
+        let Some((id, victims)) = self.may_come_back(units) else { return };
+        let ready = lock(&self.settings).stays(&id);
+        let t = lock(&self.text).clone();
+        // (one that stays loaded, but whose server was started to unload it when idle: it starts again without that)
+        if !ready || (t.current == id && t.naps) {
+            let mut a = lock(&self.away);
+            if std::mem::take(&mut a.resting) && !t.failed.is_empty() {
+                crate::log(&format!("gateway: the default model waits for the next request: {}", t.failed));
+                a.parked = true;
+                return;
+            }
+            a.resting = true;
+            drop(a);
+            return (self.text_cmd)(TextCmd::Rest(id));
         }
+        crate::log(&format!("gateway: no other model in use: loading the default one ({id})"));
+        lock(&self.away).coming = true;
+        *lock(&self.loading) = id.clone();
+        let r = victims.iter().try_for_each(|v| self.unload_now(v)).and_then(|_| self.load_now(&id, true));
+        lock(&self.loading).clear();
+        let mut a = lock(&self.away);
+        a.coming = false;
+        if let Err(e) = r {
+            crate::log(&format!("gateway: the default model didn't load, so it waits for the next request: {e}"));
+            a.parked = true;
+        }
+    }
+
+    /// The default text model, when it isn't as it should be while no other is used and may be now, and the loaded
+    /// models that go for it.
+    fn may_come_back(&self, units: &[Unit]) -> Option<(String, Vec<String>)> {
+        if self.client() {
+            return None; // nothing loads here by itself
+        }
+        let (after, id, rest) = {
+            let s = lock(&self.settings).clone();
+            let t = lock(&self.text).clone();
+            let Some(m) = t.models.iter().find(|m| s.is_default(&m.id)) else { return None };
+            // starting, stopping or loading something (llama.cpp and Basalt say "unloaded" while they load)
+            if t.busy || t.health.is_none() || (t.engine.ends() && t.health == Some(Server::Unloaded)) {
+                return None;
+            }
+            let rest = s.rest(&m.id);
+            if t.current == m.id && matches!((rest, t.health), (Rest::Standby, Some(Server::Unloaded)) | (Rest::Offline, Some(Server::Down))) {
+                lock(&self.away).resting = false;
+                return None;
+            }
+            (Duration::from_secs(s.default_back_min as u64 * 60), m.id.clone(), rest)
+        };
+        let Some(me) = units.iter().find(|u| u.id == id && !u.loaded) else { return None };
+        {
+            let a = lock(&self.away);
+            if a.parked || a.freed.is_some_and(|t| t.elapsed() < after) {
+                return None;
+            }
+        }
+        if !lock(&self.queue).is_empty() || !lock(&self.sessions).is_empty() {
+            return None;
+        }
+        // an app that asks another model's own server directly
+        for u in units.iter().filter(|u| u.loaded && !u.cpu) {
+            if self.busy(&u.id) {
+                lock(&self.rt).entry(u.id.clone()).or_default().last_used = Some(Instant::now());
+            }
+        }
+        let used: HashMap<String, Duration> = lock(&self.rt)
+            .iter()
+            .filter_map(|(k, r)| if r.inflight > 0 { Some((k.clone(), Duration::ZERO)) } else { r.last_used.max(r.mine).map(|t| (k.clone(), t.elapsed())) })
+            .collect();
+        if rest != Rest::Ready {
+            let other = units.iter().any(|u| !u.cpu && u.id != id && used.get(&u.id).is_some_and(|t| *t < after));
+            return (!other && (rest == Rest::Offline || !crate::win::full_screen())).then_some((id, vec![]));
+        }
+        let Some(victims) = residency::default_back(units, &id, self.room(), after, &|m| used.get(m).copied()) else { return None };
+        if crate::win::full_screen() {
+            return None;
+        }
+        if let Some((now, total, _)) = *lock(&self.gpu_now) {
+            let others = now - units.iter().filter(|u| u.loaded && !u.cpu).map(|u| u.vram).sum::<f64>();
+            if others > 2.5 && others + me.vram > total {
+                return None;
+            }
+        }
+        Some((id, victims))
     }
 
     /// Unload a model on request (POST /x/unload, the panel's ×).
     pub fn unload(&self, id: &str) -> Result<(), String> {
         let _gpu = lock(&self.gpu);
+        if self.is_text(id) {
+            lock(&self.away).freed = Some(Instant::now());
+        }
         self.unload_now(id)
     }
 
@@ -843,6 +1205,9 @@ impl Hub {
         let r = rt.entry(id.to_string()).or_default();
         r.inflight = r.inflight.saturating_sub(1);
         r.last_used = Some(Instant::now());
+        if !partner::is_guest(app) {
+            r.mine = r.last_used;
+        }
         if let Some(u) = r.by.get_mut(app) {
             u.inflight = u.inflight.saturating_sub(1);
             u.last = Some(Instant::now());
@@ -903,7 +1268,7 @@ impl Hub {
             .iter()
             .find(|m| {
                 let id = m.id.to_ascii_lowercase();
-                id == n || m.label.to_ascii_lowercase() == n || id.strip_prefix(crate::config::LLAMA_PREFIX) == Some(n) || m.aliases.iter().any(|a| a.to_ascii_lowercase() == n)
+                id == n || m.label.to_ascii_lowercase() == n || plain(&id) == n || m.aliases.iter().any(|a| a.to_ascii_lowercase() == n)
             })
             .map(|m| m.id.clone())
     }
@@ -940,7 +1305,7 @@ impl Hub {
             if t.current != id || t.health == Some(Server::Down) || t.health.is_none() {
                 return false;
             }
-            let m = if t.llama { crate::llama::metrics(t.port) } else { strata::metrics(t.port) };
+            let m = t.engine.metrics(t.port);
             return m.map(|m| m.running > 0).unwrap_or(false);
         }
         self.service(id).map(|s| self.state_recent(&s).busy).unwrap_or(false)
@@ -976,9 +1341,12 @@ impl Hub {
         let text = lock(&self.text).clone();
         if let Some(t) = text.models.iter().find(|m| m.id == id) {
             let settings = lock(&self.settings).clone();
+            let some = |c: u32| if c > 0 { json!(c) } else { Value::Null };
             let mut v = json!({
                 "id": t.id, "name": t.label, "kind": "text", "backend": t.backend,
-                "ctx": if t.ctx > 0 { json!(t.ctx) } else { Value::Null }, "max_ctx": Value::Null,
+                // what it runs with, or would; what the user set; what it was made for; and what fits on the card
+                "ctx": some(self.ctx_now(&t.id)), "set_ctx": some(t.ctx), "max_ctx": some(t.cost.max),
+                "fits_ctx": t.cost.fits(self.room().vram).map(|f| f.max(t.ctx)), "ctx_can_change": settings.apps_ctx,
                 "vision": false, "audio": false, "sampling": {}, "template_flags": [], "thinking": "none",
                 "loaded": t.id == text.current && text.health == Some(Server::Ready), "current": t.id == text.current,
             });
@@ -989,7 +1357,7 @@ impl Hub {
                 let mut sampling = serde_json::Map::new();
                 let mut flags: Vec<(String, String)> = vec![];
                 if let Some(meta) = self.gguf_meta(&m.gguf) {
-                    v["max_ctx"] = meta.context_length.map(|c| json!(c)).unwrap_or(Value::Null);
+                    v["max_ctx"] = meta.context_length.map(|c| json!(c)).unwrap_or(v["max_ctx"].take());
                     v["arch"] = json!(meta.arch);
                     for (k, x) in &meta.sampling {
                         sampling.insert(k.clone(), num(*x));
@@ -1007,6 +1375,16 @@ impl Hub {
                 v["sampling"] = Value::Object(sampling);
                 v["thinking"] = json!(if flags.iter().any(|(n, _)| n == "enable_thinking") { "template-flag" } else { "none" });
                 v["template_flags"] = json!(flags.iter().map(|(n, d)| json!({ "name": n, "default": template_default(d) })).collect::<Vec<_>>());
+            } else if t.backend == "basalt" {
+                let m = settings.basalt_models.iter().find(|m| m.name == plain(&t.id))?;
+                if let Some(f) = crate::basalt::facts_now(&m.file) {
+                    let can = f.can();
+                    v["vision"] = json!(m.vision && f.vision > 0);
+                    v["arch"] = json!(f.meta.arch);
+                    v["sampling"] = Value::Object(f.meta.sampling.iter().map(|(k, x)| (k.clone(), num(*x))).collect());
+                    // it takes the same levels as Strata, in each request
+                    v["thinking"] = json!(if can.thinks { "strata-effort" } else { "none" });
+                }
             } else {
                 // Strata: its launch config says whether it reads pictures; effort is per request
                 let cfg = std::env::var_os("LOCALAPPDATA")
@@ -1058,6 +1436,7 @@ impl Hub {
                     "loaded": u.loaded, "policy": u.policy.key(), "large": u.large,
                     "vram_gb": round1(u.vram), "ram_gb": round1(text.models.iter().find(|m| m.id == u.id).map(|m| m.ram_all).unwrap_or(u.ram)),
                     "current": kind == "text" && u.id == text.current,
+                    "default": kind == "text" && lock(&self.settings).is_default(&u.id),
                     "backend": backend, "busy": u.loaded && self.busy(&u.id),
                     "last_app": self.last_app(&u.id).map(|l| l.0), "last_used_s": self.last_app(&u.id).map(|l| l.1),
                 })
@@ -1085,6 +1464,7 @@ impl Hub {
                 data.extend(m.iter().map(|m| json!({ "id": format!("{}:{m}", s.id), "object": "model", "owned_by": "local", "name": m, "kind": "image", "backend": s.backend })));
             }
         }
+        data.extend(self.more_json());
         json!({ "object": "list", "data": data })
     }
 }
@@ -1159,8 +1539,9 @@ fn wait_for(limit: Duration, mut ok: impl FnMut() -> bool) -> bool {
 }
 
 /// Every 15 s: unload idle auto models, clear the way for a large model loaded from elsewhere,
-/// bring kept models back, and end expired leases.
+/// bring the default text model and kept ones back, and end expired leases.
 fn tick_loop(hub: Arc<Hub>) {
+    let mut was_client = false;
     loop {
         std::thread::sleep(Duration::from_secs(15));
         if hub.stop.load(Ordering::Relaxed) {
@@ -1206,19 +1587,35 @@ fn tick_loop(hub: Arc<Hub>) {
         for s in hub.services().iter().filter(|s| s.kind == "image") {
             let min = settings.idle_min.get(&s.id).copied().unwrap_or(10);
             let auto = units.iter().any(|u| u.id == s.id && !u.loaded && u.policy == Policy::Auto);
-            let quiet = {
-                let mut rt = lock(&hub.rt);
-                let r = rt.entry(s.id.clone()).or_default();
-                r.inflight == 0 && r.last_used.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(min as u64 * 60)
-            };
+            let quiet = hub.unused_for(&s.id) > Duration::from_secs(min as u64 * 60);
             let kept = lock(&hub.keep_open).get(&s.id).is_some_and(|t| *t > Instant::now());
             if min > 0 && auto && quiet && !kept && services::ours(s, &hub.log_dir) {
                 crate::log(&format!("gateway: {} not used for {min} min: closing it", s.id));
                 let _ = services::stop(s, &hub.log_dir);
             }
         }
+        // the default model on standby or offline, after its own use (Strata does this by itself when it was started that way)
+        if let Some(u) = units.iter().find(|u| u.loaded && settings.is_default(&u.id) && !settings.stays(&u.id)) {
+            let min = settings.idle_min_of(&u.id).unwrap_or(10);
+            let since = { let rt = lock(&hub.rt); rt.get(&u.id).and_then(|r| r.last_used.max(r.mine)) };
+            let quiet = since.map(|t| t.elapsed()).unwrap_or_else(|| hub.unused_for(&u.id));
+            if min > 0 && quiet > Duration::from_secs(min as u64 * 60) && !hub.busy(&u.id) {
+                crate::log(&format!("gateway: {} idle for {min} min: unloading", u.id));
+                let _ = hub.unload_now(&u.id);
+            }
+        }
+        // from now on only a client: what's loaded goes, once nothing uses it
+        let client = hub.client();
+        if client && !std::mem::replace(&mut was_client, client) {
+            for u in units.iter().filter(|u| u.loaded && !hub.busy(&u.id)) {
+                crate::log(&format!("gateway: this PC is only a client now: unloading {}", u.id));
+                let _ = hub.unload_now(&u.id);
+            }
+        }
+        was_client = client;
+        hub.bring_back(&hub.units());
         for id in residency::to_restore(&hub.units(), hub.room()) {
-            if !hub.is_text(&id) {
+            if !hub.is_text(&id) && !client {
                 crate::log(&format!("gateway: loading kept model {id} again"));
                 if let Err(e) = hub.load_now(&id, true) {
                     crate::log(&format!("gateway: {id}: {e}"));
@@ -1452,6 +1849,12 @@ fn respond_picture(c: &mut TcpStream, picture: Option<(&'static str, Arc<Vec<u8>
     200
 }
 
+/// Plain text, so that a browser shows it (Markdown it would download).
+fn respond_text(c: &mut TcpStream, text: &str) -> u16 {
+    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{text}", page_headers(), text.len());
+    200
+}
+
 fn error(c: &mut TcpStream, code: u16, msg: &str) -> u16 {
     respond(c, code, &json!({ "error": { "message": msg, "type": "gateway" } }))
 }
@@ -1494,9 +1897,14 @@ fn proxy(c: &mut TcpStream, req: &Request, port: u16, path: &str) -> u16 {
     if client_gone(c) {
         return 499;
     }
-    let Ok(mut s) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)) else {
+    let Ok(s) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(5)) else {
         return error(c, 502, &format!("the model's server on port {port} didn't answer"));
     };
+    proxy_over(c, req, s, port, path)
+}
+
+/// The same over a connection that's already there.
+fn proxy_over(c: &mut TcpStream, req: &Request, mut s: TcpStream, port: u16, path: &str) -> u16 {
     let _ = s.set_nodelay(true);
     let _ = c.set_nodelay(true);
     if s.write_all(forward_head(req, port, path).as_bytes()).is_err() || s.write_all(&req.body).is_err() {
@@ -1769,7 +2177,7 @@ fn handle(hub: &Arc<Hub>, conn: TcpStream) {
 fn who(hub: &Hub, req: &Request, c: &TcpStream) -> (String, Option<u32>) {
     let ours = c.local_addr().map(|a| a.port()).unwrap_or_else(|_| hub.port());
     let pid = c.peer_addr().ok().and_then(|a| if a.is_ipv6() { crate::sys::peer_process6(a.port(), ours) } else { crate::sys::peer_process(a.port(), ours) });
-    let given = req.header("x-app").map(turns::clean_name).filter(|n| !n.is_empty());
+    let given = req.header("x-app").map(turns::clean_name).filter(|n| !n.is_empty()).map(|n| if hub.from_link(req) { n } else { partner::plain_name(n) });
     let name = given.unwrap_or_else(|| match pid {
         Some(p) if p == std::process::id() => "Another device".into(),
         Some(p) => match crate::sys::process_name(p) {
@@ -1788,12 +2196,17 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
     if let Some(done) = ollama::route(hub, c, req, path, &ask) {
         return done;
     }
-    #[cfg(feature = "private")]
-    if let Some(done) = app_pages::route(hub, c, method, path) {
-        return done;
+    if hub.sends_all(&ask) {
+        if let Some(done) = partner::client_route(hub, c, req, path, &ask) {
+            return done;
+        }
     }
     match (method, path) {
         ("GET", "/health") | ("GET", "/") => (respond(c, 200, &json!({ "status": "ok", "gateway": "qwen-tray", "name": "QwkTray" })), String::new()),
+        ("GET", p) if p == "/docs" || p == "/llms.txt" || p.starts_with("/docs/") => match crate::docs::at(p) {
+            Some(text) => (respond_text(c, &text), String::new()),
+            None => (error(c, 404, "no such page: /docs lists them"), String::new()),
+        },
         ("GET", "/v1/models") => {
             let all = req.target.split_once('?').map(|(_, q)| q.split('&').any(|kv| kv == "all=1" || kv == "all=true")).unwrap_or(false);
             (respond(c, 200, &hub.models_json_for(all)), String::new())
@@ -1808,16 +2221,24 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
         }
         ("POST", "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/embeddings" | "/v1/messages") => {
             let body = req.json();
+            if let Some(found) = hub.only_there(body["model"].as_str(), "text", &ask) {
+                return partner::there_only(hub, c, req, found, &ask);
+            }
             let id = hub.resolve_text(body["model"].as_str());
             if id.is_empty() {
                 return (error(c, 503, "no text model is set up"), id);
+            }
+            if let Some(done) = partner::try_there(hub, c, req, &id, &ask) {
+                return done;
             }
             let guard = match hub.acquire(&id, &ask, &|| !client_gone(c)) {
                 Ok(g) => g,
                 Err(e) => return (error(c, 503, &e), id),
             };
             let port = hub.port_of(&id).unwrap_or(0);
-            let st = proxy(c, req, port, &req.target);
+            // Basalt answers only to the name it was started with, whatever the app called it
+            let named = if Engine::of(&id) == Engine::Basalt { req.naming(plain(&id)) } else { None };
+            let st = proxy(c, named.as_ref().unwrap_or(req), port, &req.target);
             drop(guard);
             (st, id)
         }
@@ -1827,6 +2248,9 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
             let Some(s) = hub.resolve_service(kind, req.model().as_deref()) else {
                 return (error(c, 503, none), String::new());
             };
+            if let Some(done) = partner::try_there(hub, c, req, &s.id, &ask) {
+                return done;
+            }
             let guard = match hub.acquire(&s.id, &ask, &|| !client_gone(c)) {
                 Ok(g) => g,
                 Err(e) => return (error(c, 503, &e), s.id),
@@ -1866,24 +2290,31 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
         }
         ("POST", "/v1/images/generations") => {
             let body = req.json();
-            let Some(s) = hub.resolve_service("image", body["model"].as_str().and_then(|m| m.split(':').next())) else {
+            let s = hub.resolve_service("image", body["model"].as_str().and_then(|m| m.split(':').next()));
+            if s.is_none() && !hub.sends_all(&ask) {
                 return (error(c, 503, "no image app is set up"), String::new());
-            };
+            }
+            let name = s.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| "a picture".into());
             let id = req.header("x-job").or(body["job"].as_str()).map(str::to_string).unwrap_or_else(lease_id);
             if !jobs::valid_id(&id) || lock(&hub.jobs).iter().any(|j| j.id == id) {
-                return (error(c, 400, "a job id is up to 64 letters, digits, - or _, and used once"), s.id);
+                return (error(c, 400, "a job id is up to 64 letters, digits, - or _, and used once"), name);
             }
-            let job = Job::new(id, app, body["model"].as_str().unwrap_or(&s.id));
+            let job = Job::new(id, app, body["model"].as_str().unwrap_or(&name));
             lock(&hub.jobs).push(job.clone());
-            let made = if s.backend == "comfy" { images } else { other_images };
-            match made(hub, &s, &body, &ask, &job, &|| !job.cancelled() && !client_gone(c)) {
+            let alive = || !job.cancelled() && !client_gone(c);
+            let r = partner::picture(hub, req, s.as_ref(), &body, &ask, &job, &alive).unwrap_or_else(|| match &s {
+                Some(s) if s.backend == "comfy" => images(hub, s, &body, &ask, &job, &alive),
+                Some(s) => other_images(hub, s, &body, &ask, &job, &alive),
+                None => Err((503, "no image app is set up".into())),
+            });
+            match r {
                 Ok(v) => {
                     job.set("done");
-                    (respond(c, 200, &v), s.id)
+                    (respond(c, 200, &v), name)
                 }
                 Err((code, e)) => {
                     job.set(if code == 499 { "cancelled" } else { "failed" });
-                    (error(c, code, &e), s.id)
+                    (error(c, code, &e), name)
                 }
             }
         }
@@ -1927,7 +2358,7 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
                 return (respond(c, 200, &json!({ "model": id, "busy": hub.busy(&id), "inflight": inflight,
                     "last_app": last.as_ref().map(|l| l.0.clone()), "last_used_s": last.map(|l| l.1) })), id);
             }
-            match hub.info(&name) {
+            match hub.info(&name).or_else(|| hub.more_info(&name)) {
                 Some(v) => {
                     let id = v["id"].as_str().unwrap_or("").to_string();
                     (respond(c, 200, &v), id)
@@ -1987,7 +2418,11 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
                 return (error(c, 404, &format!("no model called {name}")), String::new());
             };
             let est = hub.workflow_est(&id, workflow.as_deref());
-            (respond(c, 200, &hub.preview(&id, &Ask { est, ..ask })), id)
+            let ctx = query(&req.target, "ctx").and_then(|c| c.parse().ok());
+            if let Some(Err((_, why, fits))) = ctx.map(|c| hub.ctx_allowed(&id, c)) {
+                return (respond(c, 200, &json!({ "model": id, "can_load": false, "reason": why, "fits_ctx": fits, "would_unload": [], "waits_for": [] })), id);
+            }
+            (respond(c, 200, &hub.preview(&id, &Ask { est, ctx, ..ask })), id)
         }
         // who has the GPU and who's waiting for it
         ("GET", "/x/queue") => {
@@ -2002,20 +2437,61 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
             let Some(name) = body["model"].as_str().filter(|m| !m.trim().is_empty()) else {
                 return (error(c, 400, "say which model: {\"model\": \"...\"}"), String::new());
             };
+            // on the other PC it loads with the first request
+            if let Some(v) = hub.more_info(name).filter(|_| path == "/x/load") {
+                return (respond(c, 200, &json!({ "model": v["id"], "loaded": v["loaded"], "on": v["on"] })), name.into());
+            }
             let Some(id) = hub.resolve_known(name) else {
                 return (error(c, 404, &format!("no model called {name}")), String::new());
             };
+            // "ctx": with this context, from the start or by starting it again
+            let ctx = match &body["ctx"] {
+                Value::Null => None,
+                v if path == "/x/load" => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) => match hub.ctx_allowed(&id, n) {
+                        Ok(()) => Some(n),
+                        Err((code, why, fits)) => return (respond(c, code, &json!({ "error": { "message": why, "type": "gateway" }, "fits_ctx": fits })), id),
+                    },
+                    None => return (error(c, 400, "ctx is a whole number of tokens, like 65536"), id),
+                },
+                _ => None,
+            };
             let r = if path == "/x/load" {
-                let ask = Ask { full: true, no_wait: body["wait"].as_bool() == Some(false), ..ask };
+                let ask = Ask { full: true, no_wait: body["wait"].as_bool() == Some(false), ctx, ..ask };
                 hub.acquire(&id, &ask, &|| !client_gone(c)).map(drop)
             } else {
                 hub.unload(&id)
             };
             match r {
-                Ok(()) => (respond(c, 200, &json!({ "model": id, "loaded": path == "/x/load" })), id),
+                Ok(()) => {
+                    let mut v = json!({ "model": id, "loaded": path == "/x/load" });
+                    if path == "/x/load" && hub.is_text(&id) {
+                        v["ctx"] = json!(hub.ctx_now(&id));
+                    }
+                    (respond(c, 200, &v), id)
+                }
                 Err(e) => (error(c, 409, &e), id),
             }
         }
+        // the image apps themselves, for a program that shows their own pages
+        ("GET", "/x/apps") => {
+            let apps: Vec<Value> = hub.services().iter().filter(|s| s.kind == "image").map(|s| json!({ "id": s.id, "name": if s.label.is_empty() { &s.id } else { &s.label }, "backend": s.backend, "port": s.port, "running": hub.state_recent(s).up })).collect();
+            (respond(c, 200, &json!({ "apps": apps })), String::new())
+        }
+        ("POST", p) if p.starts_with("/x/apps/") && p.ends_with("/open") => {
+            let id = query(&format!("?id={}", p["/x/apps/".len()..].trim_end_matches("/open").trim_end_matches('/')), "id").unwrap_or_default();
+            let Some(s) = hub.service(&id).filter(|s| s.kind == "image") else {
+                return (error(c, 404, &format!("no image app called {id}")), String::new());
+            };
+            lock(&hub.keep_open).insert(s.id.clone(), Instant::now() + STAYS);
+            // (without a model: that waits until something is drawn, with a lease)
+            match services::start(&s, &hub.log_dir, Duration::from_secs(300)) {
+                Ok(()) => (respond(c, 200, &json!({ "id": s.id, "port": s.port, "stays_s": STAYS.as_secs() })), s.id),
+                Err(e) => (error(c, 503, &e), s.id),
+            }
+        }
+        // the pages add-ons have
+        ("GET", "/x/pages") => (respond(c, 200, &json!({ "pages": crate::addons::pages() })), String::new()),
         ("POST", "/x/lease") => {
             let body = req.json();
             let Some(name) = body["model"].as_str().filter(|m| !m.trim().is_empty()) else {
@@ -2084,7 +2560,7 @@ impl Hub {
             .iter()
             .find(|m| {
                 let id = m.id.to_ascii_lowercase();
-                id == n || m.label.to_ascii_lowercase() == n || id.strip_prefix(crate::config::LLAMA_PREFIX) == Some(n.as_str())
+                id == n || m.label.to_ascii_lowercase() == n || plain(&id) == n
                     || m.aliases.iter().any(|a| a.to_ascii_lowercase() == n)
             })
             .map(|m| m.id.clone())
@@ -2548,6 +3024,7 @@ mod tests {
             leases: Mutex::new(HashMap::new()),
             loading: Mutex::new(String::new()),
             loading_cpu: Mutex::new(String::new()),
+            away: Mutex::new(Away::default()),
             keep_open: Mutex::new(HashMap::new()),
             queue: Mutex::new(vec![]),
             tickets: AtomicU64::new(1),
@@ -2562,6 +3039,7 @@ mod tests {
             snap: Mutex::new(vec![]),
             busy_snap: Mutex::new(vec![]),
             state_snap: Mutex::new(HashMap::new()),
+            two: Default::default(),
             gguf: Mutex::new(HashMap::new()),
         }
     }
@@ -2740,7 +3218,7 @@ mod tests {
         let hub = test_hub(60);
         let m = |id: &str, alias: &str| TextModel {
             id: id.into(), label: id.into(), vram: 11.0, ram: 16.0, ram_all: 16.0, large: true, backend: "strata".into(), ctx: 65536,
-            aliases: vec![alias.into()],
+            aliases: vec![alias.into()], cost: Default::default(),
         };
         {
             let mut t = lock(&hub.text);
@@ -2756,9 +3234,302 @@ mod tests {
 
     fn with_model(hold: u32, loaded: bool) -> Arc<Hub> {
         let hub = test_hub(hold);
-        let m = |id: &str| TextModel { id: id.into(), label: id.into(), vram: 6.0, ram: 0.0, ram_all: 0.0, large: true, backend: "strata".into(), ctx: 0, aliases: vec![] };
+        let m = |id: &str| TextModel { id: id.into(), label: id.into(), vram: 6.0, ram: 0.0, ram_all: 0.0, large: true, backend: "strata".into(), ctx: 0, aliases: vec![], cost: Default::default() };
         *lock(&hub.text) = TextState { current: "a".into(), health: Some(if loaded { Server::Ready } else { Server::Unloaded }), models: vec![m("a"), m("b")], ..Default::default() };
         Arc::new(hub)
+    }
+
+    #[test]
+    fn apps_see_files_without_their_folders() {
+        for (said, told) in [
+            (r"C:\Users\some one\my models\a b.basalt: C:\Users\some one\my models\a b.basalt: version 0", "a b.basalt: a b.basalt: version 0"),
+            (r"error: D:\m\é\x.gguf has no MTP drafter", "error: x.gguf has no MTP drafter"),
+            ("see \"C:\\a\\llama.log\".\nmore", "see \"llama.log\".\nmore"),
+            (r"C:\a\b.gguf D:\c\d.gguf", "b.gguf d.gguf"),
+            (r"it's in C:\", "it's in "),
+            (r"é:\ and :\ stay", r"é:\ and :\ stay"),
+            ("at http://127.0.0.1:8110: refused", "at http://127.0.0.1:8110: refused"),
+            ("", ""),
+        ] {
+            assert_eq!(without_folders(said), told);
+        }
+    }
+
+    #[test]
+    fn a_failed_start_is_told_at_once() {
+        for why in ["error: no such file", ""] {
+            let (tx, rx) = std::sync::mpsc::channel::<TextCmd>();
+            let tx = Mutex::new(tx);
+            let mut hub = test_hub(0);
+            hub.text_cmd = Box::new(move |c| { let _ = lock(&tx).send(c); });
+            *lock(&hub.text) = TextState { current: "a".into(), engine: Engine::Llama, health: Some(Server::Down), failed: "an older one".into(), ..Default::default() };
+            let hub = Arc::new(hub);
+            let h = hub.clone();
+            std::thread::spawn(move || {
+                assert!(matches!(rx.recv(), Ok(TextCmd::Start)));
+                {
+                    let mut t = lock(&h.text);
+                    (t.busy, t.failed) = (true, String::new()); // as the tray does
+                }
+                std::thread::sleep(Duration::from_millis(700));
+                let mut t = lock(&h.text);
+                (t.busy, t.failed) = (false, why.into());
+            });
+            let t = Instant::now();
+            let e = hub.ensure_text("a").unwrap_err();
+            assert_eq!(e, if why.is_empty() { "a didn't start".to_string() } else { format!("a didn't start: {why}") });
+            assert!(t.elapsed() < Duration::from_secs(8));
+        }
+    }
+
+    /// A gateway with two llama.cpp models, and a stand-in for the tray that starts them as told. 0.125 GB per 1K.
+    fn with_tray(hold: u32) -> (Arc<Hub>, Arc<Mutex<Vec<String>>>) {
+        let (tx, rx) = std::sync::mpsc::channel::<TextCmd>();
+        let tx = Mutex::new(tx);
+        let mut hub = test_hub(hold);
+        hub.text_cmd = Box::new(move |c| { let _ = lock(&tx).send(c); });
+        let cost = CtxCost { base: 3.0, full: 0.125, swa: 0.0, window: 0, max: 131_072 };
+        let m = |id: &str| TextModel { id: id.into(), label: id.into(), vram: 5.0, ram: 0.5, ram_all: 0.5, large: false, backend: "strata".into(), ctx: 16_384, aliases: vec![], cost };
+        *lock(&hub.text) = TextState { current: "a".into(), engine: Engine::Llama, health: Some(Server::Ready), ctx: 16_384, models: vec![m("a"), m("b")], ..Default::default() };
+        let hub = Arc::new(hub);
+        let did: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (h, d) = (Arc::downgrade(&hub), did.clone());
+        std::thread::spawn(move || {
+            while let Ok(c) = rx.recv() {
+                let Some(h) = h.upgrade() else { return };
+                let mut t = lock(&h.text);
+                match c {
+                    TextCmd::Context(id, ctx, app) => {
+                        assert_eq!(lock(&h.rt).get(&id).map_or(0, |r| r.inflight), 0, "nothing is cut off");
+                        lock(&d).push(format!("{id} {ctx} for {app}"));
+                        (t.current, t.ctx, t.busy, t.health) = (id, ctx, true, Some(Server::Unloaded));
+                        drop(t);
+                        std::thread::sleep(Duration::from_millis(150));
+                        let mut t = lock(&h.text);
+                        (t.busy, t.health) = (false, Some(Server::Ready));
+                    }
+                    TextCmd::Switch(id) => {
+                        lock(&d).push(format!("{id} as set"));
+                        t.ctx = 16_384;
+                        t.current = id;
+                    }
+                    TextCmd::Rest(_) => unreachable!("no default model here"),
+                    TextCmd::Unload => (t.health, t.ctx) = (Some(Server::Down), 0),
+                    TextCmd::Start => (t.health, t.ctx) = (Some(Server::Ready), 16_384),
+                }
+            }
+        });
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        listen(hub.clone(), port);
+        assert!(wait_for(Duration::from_secs(3), || hub.port() != 0));
+        (hub, did)
+    }
+
+    fn call(hub: &Hub, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let b = body.to_string();
+        let (code, out) = fetch(hub.port(), method, path, (method == "POST").then_some(b.as_bytes()), Duration::from_secs(20)).unwrap();
+        (code, serde_json::from_slice(&out).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn what_a_context_takes_and_what_fits() {
+        let c = CtxCost { base: 3.0, full: 0.125, swa: 0.0, window: 0, max: 131_072 };
+        assert_eq!(c.vram_at(16_384), Some(5.0));
+        assert_eq!(c.fits(11.0), Some(65_536));
+        assert_eq!(c.fits(100.0), Some(131_072), "never more than it was made for");
+        assert_eq!(c.fits(1.0), Some(0));
+        // a sliding window stops growing
+        let w = CtxCost { full: 0.0, swa: 0.125, window: 8192, ..c };
+        assert_eq!((w.vram_at(4096), w.vram_at(65_536)), (Some(3.5), Some(4.0)));
+        assert_eq!((CtxCost::default().vram_at(4096), CtxCost::default().fits(11.0)), (None, None));
+    }
+
+    #[test]
+    fn the_docs_are_there_to_read() {
+        let (hub, _) = with_tray(0);
+        let get = |path: &str| fetch(hub.port(), "GET", path, None, Duration::from_secs(20)).map(|(code, b)| (code, String::from_utf8(b).unwrap())).unwrap();
+        let (code, list) = get("/docs");
+        assert!(code == 200 && list.contains("](gateway.md)"), "{list}");
+        assert_eq!(get("/llms.txt"), get("/docs/"));
+        assert!(get("/docs/gateway.md").1.contains("/x/load"));
+        assert_eq!(get("/docs/nothing.md").0, 404);
+    }
+
+    #[test]
+    fn an_app_loads_a_model_with_the_context_it_wants() {
+        let (hub, did) = with_tray(0);
+        // another one, from the start
+        let (code, v) = call(&hub, "POST", "/x/load", json!({ "model": "b", "ctx": 32768 }));
+        assert_eq!((code, &v["ctx"], &v["loaded"]), (200, &json!(32768), &json!(true)), "{v}");
+        // it has that already: nothing starts again
+        assert_eq!(call(&hub, "POST", "/x/load", json!({ "model": "b", "ctx": 32768 })).0, 200);
+        assert_eq!(call(&hub, "POST", "/x/load", json!({ "model": "b" })).1["ctx"], 32768, "without one: as it is");
+        assert!(lock(&did).len() == 1 && lock(&did)[0].starts_with("b 32768 for "), "{:?}", lock(&did));
+        // more, then less
+        assert_eq!(call(&hub, "POST", "/x/load", json!({ "model": "b", "ctx": 65536 })).1["ctx"], 65536);
+        assert_eq!(call(&hub, "POST", "/x/load", json!({ "model": "b", "ctx": 8192 })).1["ctx"], 8192);
+        assert_eq!(lock(&did).len(), 3);
+        // what it runs with, what the user set, and what could be had
+        let i = call(&hub, "GET", "/x/info?model=b", Value::Null).1;
+        assert_eq!((&i["ctx"], &i["set_ctx"], &i["fits_ctx"], &i["max_ctx"]), (&json!(8192), &json!(16384), &json!(65536), &json!(131072)), "{i}");
+        // unloaded: the user's again
+        assert_eq!(call(&hub, "POST", "/x/unload", json!({ "model": "b" })).0, 200);
+        assert_eq!(call(&hub, "GET", "/x/info?model=b", Value::Null).1["ctx"], 16384);
+    }
+
+    #[test]
+    fn a_context_that_cant_be_had_is_refused_with_the_reason() {
+        let (hub, did) = with_tray(0);
+        let ask = |ctx: Value| call(&hub, "POST", "/x/load", json!({ "model": "a", "ctx": ctx }));
+        let (code, v) = ask(json!(98304));
+        assert_eq!((code, &v["fits_ctx"]), (409, &json!(65536)), "{v}");
+        assert!(ask(json!(200_000)).1["error"]["message"].as_str().unwrap().contains("131072"));
+        for bad in [json!(0), json!(500), json!("64K"), json!(-1), json!(1.5)] {
+            assert_eq!(ask(bad.clone()).0, 400, "{bad}");
+        }
+        let p = call(&hub, "GET", "/x/plan?model=a&ctx=98304", Value::Null).1;
+        assert_eq!((&p["can_load"], &p["fits_ctx"]), (&json!(false), &json!(65536)));
+        lock(&hub.settings).apps_ctx = false;
+        assert_eq!(ask(json!(32768)).0, 403);
+        assert_eq!(call(&hub, "POST", "/x/load", json!({ "model": "a" })).0, 200, "loading it as it's set is still fine");
+        assert!(lock(&did).is_empty());
+    }
+
+    #[test]
+    fn a_context_change_waits_for_whoever_uses_the_model() {
+        let (hub, did) = with_tray(60);
+        let busy = hub.count("a", &Ask::from("chat"));
+        // seen beforehand: it's in its own way, and who's in it
+        let ask = Ask { ctx: Some(32_768), ..Ask::from("code") };
+        let p = hub.preview("a", &ask);
+        assert_eq!((&p["would_unload"][0]["id"], &p["waits_for"], &p["needs_vram_gb"]), (&json!("a"), &json!(["chat"]), &json!(7.0)), "{p}");
+        let e = hub.acquire("a", &Ask { no_wait: true, ..ask.clone() }, &|| true).err().unwrap();
+        assert!(e.contains("chat is using"), "{e}");
+        // the app itself never waits for its turn, only for its own answer to finish
+        let h = hub.clone();
+        let t = std::thread::spawn(move || h.acquire("a", &Ask { ctx: Some(32_768), ..Ask::from("chat") }, &|| true).map(drop));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!t.is_finished() && lock(&did).is_empty(), "an answer is being written");
+        assert!(hub.join("a", &Ask::from("chat")).is_none(), "nothing new starts on it meanwhile");
+        drop(busy);
+        t.join().unwrap().unwrap();
+        assert_eq!(*lock(&did), ["a 32768 for chat"]);
+        assert!(hub.join("a", &Ask::from("chat")).is_some(), "and it goes on");
+    }
+
+    #[test]
+    fn at_least_never_makes_it_smaller() {
+        let (hub, _) = with_tray(0);
+        let want = |n: Option<u64>| hub.ctx_wanted("a", &Ask { ctx: hub.ctx_at_least("a", n), at_least: true, ..Ask::from("x") });
+        assert_eq!(want(None), None);
+        assert_eq!(want(Some(2048)), None, "what Ollama's apps send without thinking");
+        assert_eq!(want(Some(16_384)), None);
+        assert_eq!(want(Some(40_000)), Some(40_000));
+        assert_eq!(want(Some(1 << 40)), Some(65_536), "as much as can be had");
+        lock(&hub.settings).apps_ctx = false;
+        assert_eq!(want(Some(40_000)), None);
+    }
+
+    #[test]
+    fn the_default_text_model_comes_back_by_itself() {
+        let hub = with_model(5, false);
+        lock(&hub.settings).policy.insert("b".into(), "keep".into());
+        let back = || hub.may_come_back(&hub.units()).map(|b| b.0);
+        hub.unused_for("a");
+        assert_eq!(back().as_deref(), Some("b"), "nothing was used since the start");
+        assert!(hub.units().iter().all(|u| u.policy == Policy::Auto), "other models may push it out");
+        // while another answers, and for the set time after
+        let g = hub.count("a", &Ask::from("chat"));
+        assert_eq!(back(), None);
+        drop(g);
+        assert_eq!(back(), None);
+        let long_ago = || lock(&hub.rt).get_mut("a").into_iter().for_each(|r| (r.last_used, r.mine) = (Some(Instant::now() - Duration::from_secs(301)), None));
+        long_ago();
+        assert_eq!(back().as_deref(), Some("b"));
+        // unloaded by the user: not until a text model is asked for
+        hub.park(true);
+        assert_eq!(back(), None);
+        drop(hub.count("a", &Ask::from("chat")));
+        long_ago();
+        assert_eq!(back().as_deref(), Some("b"));
+        // an app freed it: the set time counts from then
+        lock(&hub.away).freed = Some(Instant::now());
+        assert_eq!(back(), None);
+        lock(&hub.away).freed = None;
+        // picked another in the panel: that's use, too
+        let mut t = lock(&hub.text).clone();
+        t.current = "b".into();
+        hub.set_text(t.clone());
+        t.current = "a".into();
+        hub.set_text(t.clone());
+        assert_eq!(back(), None);
+        long_ago();
+        // something is starting; an app has the GPU for a while; other programs fill the card
+        t.busy = true;
+        lock(&hub.text).busy = true;
+        assert_eq!(back(), None);
+        lock(&hub.text).busy = false;
+        hub.set_gpu(Some((9.0, 12.0, 0.0)));
+        assert_eq!(back(), None);
+        hub.set_gpu(Some((1.0, 12.0, 0.0)));
+        assert_eq!(back().as_deref(), Some("b"));
+        lock(&hub.sessions).insert("s".into(), Session { app: "agent".into(), until: Instant::now() + Duration::from_secs(60), pid: None, started: Instant::now() });
+        assert_eq!(back(), None);
+        lock(&hub.sessions).clear();
+        // it's in, or there's no default
+        (lock(&hub.text).current, lock(&hub.text).health) = ("b".into(), Some(Server::Ready));
+        assert_eq!(back(), None);
+        lock(&hub.settings).policy.clear();
+        lock(&hub.text).health = Some(Server::Unloaded);
+        assert_eq!(back(), None);
+    }
+
+    #[test]
+    fn the_default_model_goes_to_standby_or_offline() {
+        let (tx, rx) = std::sync::mpsc::channel::<TextCmd>();
+        let tx = Mutex::new(tx);
+        let mut hub = test_hub(5);
+        hub.text_cmd = Box::new(move |c| { let _ = lock(&tx).send(c); });
+        let m = |id: &str| TextModel { id: id.into(), label: id.into(), vram: 6.0, ram: 0.0, ram_all: 0.0, large: true, backend: "strata".into(), ctx: 0, aliases: vec![], cost: Default::default() };
+        *lock(&hub.text) = TextState { current: "a".into(), health: Some(Server::Ready), models: vec![m("a"), m("b"), m("llama:c")], ..Default::default() };
+        lock(&hub.settings).set_default("b");
+        let set = |rest: &str| lock(&hub.settings).default_rest = rest.into();
+        let state = |id: &str, h: Server| { let mut t = lock(&hub.text); (t.current, t.health) = (id.into(), Some(h)); };
+        // asked for a step? (and which)
+        let asked = || { hub.bring_back(&hub.units()); match rx.try_recv() { Ok(TextCmd::Rest(id)) => Some(id), Ok(_) => panic!("another command"), Err(_) => None } };
+        for rest in ["standby", "offline"] {
+            set(rest);
+            // another model that's in use, or was a moment ago, stays
+            state("a", Server::Ready);
+            lock(&hub.rt).entry("a".into()).or_default().last_used = Some(Instant::now());
+            assert_eq!(asked(), None);
+            lock(&hub.rt).get_mut("a").unwrap().last_used = Some(Instant::now() - Duration::from_secs(301));
+            assert_eq!(asked().as_deref(), Some("b"), "{rest}: the other one's time is over");
+            state("a", Server::Down);
+            assert_eq!(asked().as_deref(), Some("b"), "{rest}: not the one picked yet");
+            // picked: on standby its server is up, offline it isn't
+            state("b", Server::Down);
+            assert_eq!(asked().is_some(), rest == "standby");
+            state("b", Server::Unloaded);
+            assert_eq!(asked().is_some(), rest == "offline");
+            // in use itself
+            state("b", Server::Ready);
+            assert_eq!(asked(), None);
+        }
+        // a start that failed isn't tried again and again
+        set("standby");
+        state("b", Server::Down);
+        assert!(asked().is_some());
+        lock(&hub.text).failed = "no such file".into();
+        assert_eq!(asked(), None);
+        assert!(lock(&hub.away).parked);
+        hub.park(false);
+        lock(&hub.text).failed.clear();
+        // one that stays loaded, but whose server unloads it when idle: started again
+        set("ready");
+        state("b", Server::Unloaded);
+        lock(&hub.text).naps = true;
+        assert_eq!(asked().as_deref(), Some("b"));
     }
 
     #[test]

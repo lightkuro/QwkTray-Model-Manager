@@ -9,6 +9,7 @@ use serde::Deserialize;
 use windows_sys::Win32::Security::Cryptography::*;
 
 use crate::net;
+use crate::win::wide;
 
 const RELEASES: &str = "https://github.com/lightkuro/QwkTray-Model-Manager/releases";
 /// The public half of the release key (installer\new-key.ps1): x then y on NIST P-256.
@@ -40,8 +41,60 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Builds with modules of their own would lose them to the public installer.
-const OWN_BUILD: bool = cfg!(feature = "private");
+/// QwkChat's part in an update, from the copy beside the tray.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Chat {
+    /// not here: whatever was chosen when it was installed
+    Missing,
+    /// the public one: replaced along with the tray
+    Public,
+    /// a build with modules of its own, which the public installer would take away: left as it is
+    Own,
+}
+
+pub fn chat(exe: &Path) -> Chat {
+    match exe.is_file() {
+        false => Chat::Missing,
+        true if own_build(exe) => Chat::Own,
+        true => Chat::Public,
+    }
+}
+
+/// Does a program's version information name it a private build? (QwkChat's build.rs says so when it has any.)
+fn own_build(exe: &Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let file = wide(&exe.display().to_string());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut());
+        // (in u32s: what's looked up in it has to be aligned)
+        let mut data = vec![0u32; (size as usize).div_ceil(4)];
+        if size == 0 || GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return false;
+        }
+        let look = |what: &str| {
+            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+            (VerQueryValueW(data.as_ptr().cast(), wide(what).as_ptr(), &mut at, &mut len) != 0 && !at.is_null()).then_some((at.cast::<u16>().cast_const(), len as usize))
+        };
+        // the languages its texts are in, as pairs of (language, code page); the length is in bytes here, in letters below
+        let Some((langs, len)) = look("\\VarFileInfo\\Translation") else { return false };
+        std::slice::from_raw_parts(langs, len / 2).chunks_exact(2).any(|l| {
+            look(&format!("\\StringFileInfo\\{:04x}{:04x}\\PrivateBuild", l[0], l[1]))
+                .is_some_and(|(t, n)| !String::from_utf16_lossy(std::slice::from_raw_parts(t, n)).trim_matches(['\0', ' ']).is_empty())
+        })
+    }
+}
+
+/// What the installer is told to do. The parts are named each time, as it would otherwise repeat the last choice:
+/// after an update of the tray alone, QwkChat would never be updated again.
+pub fn setup_args(chat: Chat) -> Vec<&'static str> {
+    let mut args = vec!["/SILENT", "/NORESTART"];
+    match chat {
+        Chat::Missing => {}
+        Chat::Public => args.push("/COMPONENTS=tray,chat"),
+        Chat::Own => args.push("/COMPONENTS=tray"),
+    }
+    args
+}
 
 /// Put there by the installer; a copy without it was put in place by hand.
 fn installed() -> bool {
@@ -54,8 +107,8 @@ pub fn card() -> (String, String, bool) {
     let now = env!("CARGO_PKG_VERSION");
     let line = if s.line.is_empty() { format!("This is version {now}. Nothing is looked up until you click.") } else { s.line.clone() };
     let button = match &s.offer {
-        Some(m) if !OWN_BUILD && installed() => format!("Update to {}", m.version),
-        Some(_) if !OWN_BUILD => "Open download page".to_string(),
+        Some(m) if installed() => format!("Update to {}", m.version),
+        Some(_) => "Open download page".to_string(),
         _ => "Check for updates".to_string(),
     };
     (line, button, !s.busy)
@@ -120,7 +173,7 @@ fn text(url: &str) -> Result<String, String> {
 }
 
 /// Look up the latest release (on a thread of its own), then call `done`.
-pub fn check(done: impl FnOnce() + Send + 'static) {
+pub fn check(chat: PathBuf, done: impl FnOnce() + Send + 'static) {
     {
         let mut s = state();
         if s.busy {
@@ -136,8 +189,8 @@ pub fn check(done: impl FnOnce() + Send + 'static) {
         s.busy = false;
         match found {
             Ok(m) if newer(&m.version, now) => {
-                s.line = if OWN_BUILD {
-                    format!("Version {} is out. This copy has your own modules, so build it from source.", m.version)
+                s.line = if self::chat(&chat) == Chat::Own {
+                    format!("Version {} is out. You have {now}. Your QwkChat has modules of its own, so it stays as it is.", m.version)
                 } else {
                     format!("Version {} is out. You have {now}.", m.version)
                 };
@@ -161,8 +214,8 @@ pub enum Click {
 pub fn click() -> Click {
     let s = state();
     match &s.offer {
-        Some(m) if !OWN_BUILD && installed() => Click::Download(m.clone()),
-        Some(_) if !OWN_BUILD => Click::Page(format!("{RELEASES}/latest")),
+        Some(m) if installed() => Click::Download(m.clone()),
+        Some(_) => Click::Page(format!("{RELEASES}/latest")),
         _ => Click::Check,
     }
 }
@@ -217,6 +270,25 @@ mod tests {
         assert!(!newer("0.9.0", "1.0.0"));
         assert!(!newer("2.0", "1.0.0"));
         assert!(!newer("9.9.9-beta", "1.0.0"));
+    }
+
+    #[test]
+    fn a_private_build_is_told_from_a_public_one() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert_eq!(chat(&windows.join("no such program.exe")), Chat::Missing);
+        assert_eq!(chat(&windows.join("explorer.exe")), Chat::Public);
+        // (a file without version information)
+        assert_eq!(chat(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))), Chat::Public);
+        assert!(setup_args(Chat::Own).contains(&"/COMPONENTS=tray"));
+        assert!(setup_args(Chat::Public).contains(&"/COMPONENTS=tray,chat"));
+    }
+
+    /// `QWK_CHAT_EXE=…\QwkChat.exe QWK_CHAT_IS=Own cargo test a_real_qwkchat -- --ignored`
+    #[test]
+    #[ignore]
+    fn a_real_qwkchat() {
+        let exe = PathBuf::from(std::env::var_os("QWK_CHAT_EXE").expect("QWK_CHAT_EXE"));
+        assert_eq!(format!("{:?}", chat(&exe)), std::env::var("QWK_CHAT_IS").expect("QWK_CHAT_IS"));
     }
 
     /// Made with installer\sign.ps1 and a key thrown away afterwards, so the two sides can't drift apart.

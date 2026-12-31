@@ -15,11 +15,13 @@ pub struct Page {
     pub blocks: Vec<Block>,
 }
 
+/// The gateway's address as the text has it.
+const USUAL: &str = "http://127.0.0.1:8090/v1";
 const TEXT: &str = include_str!("../docs/guide.md");
 
 /// The pages, with the gateway's address filled in.
 pub fn pages(gateway: &str) -> Vec<Page> {
-    parse(&TEXT.replace("{gateway}", if gateway.is_empty() { "http://127.0.0.1:8090/v1" } else { gateway }))
+    parse(&if gateway.is_empty() { TEXT.to_string() } else { TEXT.replace(USUAL, gateway) })
 }
 
 fn parse(text: &str) -> Vec<Page> {

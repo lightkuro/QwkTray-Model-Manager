@@ -1,4 +1,4 @@
-//! The "Get a model" page: its rows, the one download that can run, and setting the model up once it's here.
+//! The Installs page (Settings › Installs): its rows, the one download that can run, and setting the model up once it's here.
 
 use super::*;
 use crate::get::{self, Flavour, Plan};

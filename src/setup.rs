@@ -90,6 +90,9 @@ mod tests {
         // a fresh install: the page is due, and nothing may be looked for
         let mut s = Settings::load(&file);
         assert!(!s.setup_done);
+        // apps can use the models from the start; everything else that's optional is off
+        assert!(s.ext("gateway") && ["llama", "basalt", "folders", "services", "mcp", "sharing", "two", "hotspot", "cputemp"].iter().all(|k| !s.ext(k)));
+        assert!(!s.share_lan && !s.share_tailnet);
         assert!(PLACES.iter().all(|p| !s.may_look(p.0)));
         // ticked ones stay allowed after a restart, the rest don't
         s.look_for = Some(vec![JAN.into()]);
@@ -101,6 +104,43 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         let s = Settings::load(&file);
         assert!(s.setup_done && PLACES.iter().all(|p| s.may_look(p.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_kept() {
+        let dir = std::env::temp_dir().join(format!("qt-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tray-settings.json");
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        // none yet, a good one, and one saved with a mark at the start: nothing to rescue
+        assert!(Settings::rescue(&file).is_none());
+        for good in [&b"{\"gateway_port\": 9}"[..], b"\xEF\xBB\xBF{\"gateway_port\": 9}"] {
+            std::fs::write(&file, good).unwrap();
+            assert!(Settings::rescue(&file).is_none());
+            assert_eq!(Settings::load(&file).gateway_port, 9);
+        }
+        assert_eq!(files(), 1);
+        // cut off, a wrong type, empty: each is kept as it was, beside the ones before
+        for (i, bad) in ["{\"gateway_port\": 9,", "{\n\"gateway_port\": \"x\"}", ""].iter().enumerate() {
+            std::fs::write(&file, bad).unwrap();
+            let (why, copy) = Settings::rescue(&file).unwrap();
+            assert!(why.contains("line"), "{why}");
+            assert_eq!(std::fs::read_to_string(dir.join(copy.unwrap())).unwrap(), *bad);
+            assert_eq!(files(), i + 2);
+            // the usual ones, and saving them ends it
+            let s = Settings::load(&file);
+            assert_eq!(s.gateway_port, 8090);
+            s.save(&file);
+            assert!(Settings::rescue(&file).is_none());
+        }
+        // it couldn't be copied: the file stays as it is
+        std::fs::write(&file, "{").unwrap();
+        let mut s = Settings::load(&file);
+        s.hold = true;
+        s.save(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-//! Sharing the model's API beyond this PC, both off unless turned on in Settings › General.
+//! Sharing the model's API beyond this PC, both off unless turned on in Settings › Connections.
 //!
 //! - Tailnet: `tailscale serve --http=<port>` forwards the port to your Tailscale devices only. The traffic comes in through
 //!   Tailscale itself, so Windows Firewall isn't involved, and nothing on the LAN can reach it.
@@ -74,6 +74,19 @@ pub fn serve_off(port: u16) -> Result<(), String> {
     }
 }
 
+/// The same for a plain connection (multi-device sharing: link.rs has its own encryption, and isn't HTTP).
+pub fn pass_on(port: u16) -> Result<(), String> {
+    tailscale(&["serve", "--bg", &format!("--tcp={port}"), &format!("tcp://127.0.0.1:{port}")]).map(|_| ())
+}
+
+pub fn pass_off(port: u16) -> Result<(), String> {
+    match tailscale(&["serve", &format!("--tcp={port}"), "off"]) {
+        Ok(_) => Ok(()),
+        Err(e) if e.contains("not found") || e.contains("does not exist") || e.contains("no serve config") => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The address this PC uses on the local network: the one the default route leaves from (no packet is sent).
 /// None when that isn't a private LAN address (e.g. on a VPN or Tailscale exit node).
 pub fn lan_ip() -> Option<Ipv4Addr> {
@@ -86,7 +99,7 @@ pub fn lan_ip() -> Option<Ipv4Addr> {
 }
 
 /// 10/8, 172.16/12, 192.168/16 (not Tailscale's 100.64/10)
-fn is_private(ip: Ipv4Addr) -> bool {
+pub fn is_private(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
 }

@@ -36,6 +36,8 @@ pub struct MenuState {
     pub autostart: bool,
     pub opencode: bool,
     pub chat: bool,
+    /// multi-device sharing lends this PC's card: whether that's paused
+    pub sharing: Option<bool>,
 }
 
 thread_local! {
@@ -286,7 +288,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 fn popup(hwnd: HWND, _x: i32, _y: i32) {
     let m = MENU.with(|m| m.borrow().clone());
     win::apply_menu_theme();
-    const ITEMS: [&str; 11] = ["", "panel", "start", "stop", "unload", "load", "restart", "opencode", "autostart", "quit", "chat"];
+    const ITEMS: [&str; 12] = ["", "panel", "start", "stop", "unload", "load", "restart", "opencode", "autostart", "quit", "chat", "two-pause"];
     unsafe {
         let menu = CreatePopupMenu();
         let add = |id: usize, text: &str, enabled: bool, checked: bool| {
@@ -321,6 +323,9 @@ fn popup(hwnd: HWND, _x: i32, _y: i32) {
         add(7, "Open OpenCode", m.opencode, false);
         if m.chat {
             add(10, "Open QwkChat", true, false);
+        }
+        if let Some(paused) = m.sharing {
+            add(11, "Pause sharing with the other PC", true, paused);
         }
         sep();
         add(8, "Start with Windows", true, m.autostart);

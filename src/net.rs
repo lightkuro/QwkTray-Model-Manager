@@ -1,5 +1,5 @@
 //! Downloads, through Windows' own HTTPS (WinHTTP: its certificates and proxy settings) and its SHA-256.
-//! Only "Get a model" uses this, and only after a click. Nothing about this PC or its user is sent along.
+//! Only Settings › Installs uses this, and only after a click. Nothing about this PC or its user is sent along.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};

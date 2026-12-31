@@ -15,6 +15,11 @@ pub struct Sample {
     pub gpu: Option<Gpu>,
     pub gpu_name: String,
     pub ram: Ram,
+    /// how busy the CPU is (%), and its temperature (°C) with the program that reads it
+    pub cpu: Option<f64>,
+    pub cpu_temp: Option<(u32, &'static str)>,
+    /// what the models running here take of the VRAM, RAM and CPU (None: none is running)
+    pub models: Option<crate::sys::Models>,
     /// Windows' GPU memory counters (whole card, and Qwen's engine alone)
     pub mem: Option<GpuMem>,
     /// GiB of Qwen's GPU memory that moved to shared (system) memory since it loaded
@@ -96,6 +101,8 @@ pub struct Speed {
     pub verdict: Verdict,
     pub baseline: Option<f64>,
     pub baseline_hit: Option<f64>,
+    /// how fast this model's last answer was, from an earlier run
+    pub remembered: Option<f64>,
     /// this model's speed with an 8K context, when it was tested (speedtest.rs)
     pub tested: Option<f64>,
 }
@@ -113,7 +120,7 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 
 impl Speed {
     pub fn new() -> Self {
-        Speed { points: VecDeque::new(), last_id: None, verdict: Verdict::Normal, baseline: None, baseline_hit: None, tested: None }
+        Speed { points: VecDeque::new(), last_id: None, verdict: Verdict::Normal, baseline: None, baseline_hit: None, remembered: None, tested: None }
     }
 
     /// Take in the newest requests; returns the verdict for each new one (oldest first).
@@ -420,7 +427,7 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
                     None => tip += " No model is running, so this is other apps' use.",
                 }
                 if loaded {
-                    tip += " Strata's expert cache fills free VRAM on purpose, so near-full is normal.";
+                    tip += " Strata and Basalt fill free VRAM with experts on purpose, so near-full is normal with them.";
                 }
                 if let Some(m) = s.mem {
                     tip += &format!(" Shared GPU memory: {:.1} GB.", m.shared);
@@ -513,7 +520,20 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
         },
         "speed" => {
             let Some((v, _)) = speed.now(m) else {
-                return Reading::unknown("Speed", "Tokens per second of answers. Shows after the first one.");
+                // nothing since the tray started or the model was picked: what's known from before
+                let (label, v, tip) = match (speed.remembered, speed.tested) {
+                    (Some(v), _) => ("Last speed", v, format!("This model's last answer: {v:.0} tok/s")),
+                    (None, Some(v)) => ("Benchmark", v, format!("This model's benchmark: {v:.0} tok/s\nIts own answers show here after the first one.")),
+                    _ => return Reading::unknown("Speed", "Tokens per second of answers. Shows after the first one."),
+                };
+                return Reading {
+                    value: format!("{v:.0}"),
+                    total: " tok/s".into(),
+                    short: format!("{v:.0} tok/s"),
+                    number: format!("{v:.0} tok/s"),
+                    known: true,
+                    ..Reading::unknown(label, &tip)
+                };
             };
             let slowed = speed.share(v).filter(|s| *s < SLOWED);
             let lvl = match speed.verdict {
@@ -524,7 +544,11 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
                 _ => 0,
             };
             Reading {
-                label: slowed.map(|s| format!("Speed · {:.0}%", s * 100.0)).unwrap_or("Speed".into()),
+                label: match slowed {
+                    _ if !loaded => "Last speed".into(),
+                    Some(s) => format!("Speed · {:.0}%", s * 100.0),
+                    None => "Speed".into(),
+                },
                 cap_label: "Speed".into(),
                 fraction: 0.0,
                 value: format!("{v:.0}"),
@@ -599,6 +623,24 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
                 }
             }
             None => Reading::unknown("GPU hotspot", "Read live from the NVIDIA driver; needs an NVIDIA card."),
+        },
+        "cpu" => match s.cpu {
+            Some(p) => percent("CPU load", p, 0, "How busy the processor is, all cores together.".into()),
+            None => Reading::unknown("CPU load", "Shows in a moment."),
+        },
+        "cputemp" => match s.cpu_temp {
+            Some((t, via)) => {
+                let shown = if sub { format!("{:.0}°F", t as f64 * 9.0 / 5.0 + 32.0) } else { format!("{t}°C") };
+                Reading {
+                    value: shown.clone(),
+                    short: shown.clone(),
+                    number: shown,
+                    level: level(t as f64, 85.0, 95.0),
+                    known: true,
+                    ..Reading::unknown("CPU temp", &format!("Processor temperature, from {via}."))
+                }
+            }
+            None => Reading::unknown("CPU temp", "Windows can't read it by itself. Turn on CPU temperature in Settings › Extensions, or run one of these:\nMSI Afterburner (tick CPU temperature under Monitoring)\nHWiNFO (turn on Shared Memory Support)\nCore Temp"),
         },
         "last" => match m.and_then(|m| m.requests.first()) {
             Some(r) => {
@@ -709,6 +751,9 @@ pub fn example() -> (Sample, Speed) {
         metrics: Some(metrics),
         gpu_name: "RTX 3060".into(),
         ram: Ram { used: 21.6, total: 32.0 },
+        cpu: Some(17.0),
+        cpu_temp: Some((58, "MSI Afterburner")),
+        models: Some(crate::sys::Models { vram: 10.4, ram: 13.2, cpu: Some(9.0) }),
         mem: Some(GpuMem { used: 11.4, shared: 5.6, qwen_dedicated: Some(10.4), qwen_shared: Some(5.5) }),
         spill: 0.0,
     };
@@ -776,6 +821,40 @@ pub fn both_ways(settings: &crate::config::Settings, key: &str) -> (BarInfo, Til
     (bar, tile)
 }
 
+/// The models' part of a bar (as a share of the whole bar, like its fraction) and a line that says it. None for a
+/// reading that isn't shared out between them and the rest.
+fn models_part(key: &str, s: &Sample, fraction: f32) -> Option<(f32, String)> {
+    let m = s.models.unwrap_or_default();
+    let (part, total) = match key {
+        "vram" => (m.vram, s.gpu.filter(|g| g.total > 0.0)?.total),
+        "ram" => (m.ram, s.ram.total),
+        "shared" => (s.mem?.qwen_shared.unwrap_or(0.0), (s.ram.total / 2.0).max(1.0)),
+        "cpu" => (m.cpu.unwrap_or(0.0), 100.0),
+        _ => return None,
+    };
+    let whole = fraction as f64 * total;
+    let part = part.clamp(0.0, whole);
+    let show = |v: f64| if key == "cpu" { format!("{v:.0}%") } else { format!("{} GB", gb(v)) };
+    Some(((part / total.max(0.001)) as f32, format!("Blue: models, {}\nGrey: everything else, {}", show(part), show(whole - part))))
+}
+
+/// One item's reading, or the one chosen to stand in while it has nothing to show, with the key of what it is.
+fn item_reading(settings: &crate::config::Settings, item: &crate::config::PanelItem, s: &Sample, speed: &Speed, loaded: bool, live: bool, pct: f64) -> (String, Reading) {
+    let r = reading(&item.key, item.sub, s, speed, loaded, live, pct);
+    if !r.known {
+        if let Some(k) = settings.other_for(item) {
+            // °F stays °F
+            let sub = if crate::config::kind(&item.key).is_some_and(|i| i.sub == k.sub) { item.sub } else { k.sub_default };
+            let mut o = reading(k.key, sub, s, speed, loaded, live, pct);
+            if o.known {
+                o.tip += &format!("\nHere while {} has nothing to show.", r.label);
+                return (k.key.to_string(), o);
+            }
+        }
+    }
+    (item.key.clone(), r)
+}
+
 pub fn build(settings: &crate::config::Settings, s: &Sample, speed: &Speed, loaded: bool, live: bool) -> View {
     let pct = settings.memory_alert_pct as f64;
     let mut main = None;
@@ -785,8 +864,9 @@ pub fn build(settings: &crate::config::Settings, s: &Sample, speed: &Speed, load
         if !settings.shows(&item.key) {
             continue;
         }
-        let r = reading(&item.key, item.sub, s, speed, loaded, live, pct);
+        let (shown, r) = item_reading(settings, item, s, speed, loaded, live, pct);
         if item.bar {
+            let part = models_part(&shown, s, r.fraction).filter(|_| settings.bar_split && r.known);
             let b = BarInfo {
                 key: item.key.clone().into(),
                 label: r.label.into(),
@@ -797,9 +877,12 @@ pub fn build(settings: &crate::config::Settings, s: &Sample, speed: &Speed, load
                 short: r.short.into(),
                 level: r.level,
                 known: r.known,
-                tip: r.tip.into(),
+                tip: match &part { Some((_, t)) => format!("{t}\n\n{}", r.tip), None => r.tip }.into(),
                 arc: donut(if r.known { r.fraction } else { 0.0 }).into(),
-                flag: if item.key == "vram" { spill_flag(s.spill) } else { 0 },
+                split: part.is_some(),
+                part: part.as_ref().map_or(0.0, |p| p.0),
+                part_arc: donut(part.as_ref().map_or(0.0, |p| p.0)).into(),
+                flag: if shown == "vram" { spill_flag(s.spill) } else { 0 },
                 fill: true,
             };
             if settings.bar_style == "main" && main.is_none() {
@@ -808,7 +891,7 @@ pub fn build(settings: &crate::config::Settings, s: &Sample, speed: &Speed, load
                 bars.push(b);
             }
         } else if tiles.len() < crate::config::MAX_NUMBERS {
-            tiles.push(TileInfo { flag: if item.key == "vram" { spill_flag(s.spill) } else { 0 }, key: item.key.clone().into(), label: r.label.into(), value: r.number.into(), level: r.level, known: r.known, tip: r.tip.into(), spark: r.spark.into() });
+            tiles.push(TileInfo { flag: if shown == "vram" { spill_flag(s.spill) } else { 0 }, key: item.key.clone().into(), label: r.label.into(), value: r.number.into(), level: r.level, known: r.known, tip: r.tip.into(), spark: r.spark.into() });
         }
     }
     let frac = |key: &str| {
@@ -821,15 +904,20 @@ pub fn build(settings: &crate::config::Settings, s: &Sample, speed: &Speed, load
         .iter()
         .filter(|k| k.as_str() != "status" && settings.shows(k))
         .map(|k| {
-            let r = reading(k, false, s, speed, loaded, live, pct);
+            // the stand-in chosen for it on the panel holds here too
+            let item = settings.items.iter().find(|i| &i.key == k);
+            let item = crate::config::PanelItem { sub: false, ..item.cloned().unwrap_or_else(|| crate::config::PanelItem::new(k, false)) };
+            let (k, r) = item_reading(settings, &item, s, speed, loaded, live, pct);
             let label = match k.as_str() {
                 "last" => "Last".to_string(),
                 "temp" => "GPU".to_string(),
                 "hotspot" => "Hotspot".to_string(),
                 "perf" => "Perf".to_string(),
+                "cpu" | "cputemp" => "CPU".to_string(),
                 _ => r.label,
             };
-            let fill = crate::config::kind(k).is_some_and(|k| k.can_bar);
+            let fill = crate::config::kind(&k).is_some_and(|k| k.can_bar);
+            let part = models_part(&k, s, r.fraction).filter(|_| settings.bar_split && r.known && settings.mini_form != "text");
             BarInfo {
                 key: k.as_str().into(),
                 label: label.into(),
@@ -840,7 +928,10 @@ pub fn build(settings: &crate::config::Settings, s: &Sample, speed: &Speed, load
                 fraction: if r.known { r.fraction } else { 0.0 },
                 level: r.level,
                 known: r.known,
-                tip: r.tip.into(),
+                tip: match &part { Some((_, t)) => format!("{t}\n\n{}", r.tip), None => r.tip }.into(),
+                split: part.is_some(),
+                part: part.as_ref().map_or(0.0, |p| p.0),
+                part_arc: donut(part.as_ref().map_or(0.0, |p| p.0)).into(),
                 arc: if fill { donut(if r.known { r.fraction } else { 0.0 }).into() } else { "".into() },
                 flag: if k == "vram" { spill_flag(s.spill) } else { 0 },
                 fill,
@@ -907,6 +998,7 @@ pub fn model_view(settings: &crate::config::Settings, s: &Sample, u: &ModelUse) 
             arc: donut(f).into(),
             flag: 0,
             fill: true,
+            ..Default::default()
         }
     };
     let vram = bar("vram", "VRAM", u.vram, s.gpu.map(|g| g.total).unwrap_or(0.0), "This model's own share of the graphics card's memory");
@@ -1095,5 +1187,78 @@ mod more_tests {
         assert_eq!(read(&speed, "speed", true).label, "Speed · 50%");
         speed.tested = None;
         assert!(!read(&speed, "perf", false).known && !read(&speed, "speed", false).tip.contains('%'));
+    }
+
+    #[test]
+    fn speed_falls_back_to_what_is_known() {
+        let (s, mut speed) = example();
+        let off = Sample { metrics: None, ..s.clone() };
+        let read = |speed: &Speed, loaded: bool| reading("speed", true, &off, speed, loaded, false, 90.0);
+        // unloaded after answering: its last answer, called that
+        let r = read(&speed, false);
+        assert_eq!((r.label.as_str(), r.number.as_str(), r.known), ("Last speed", "42 tok/s", true));
+        assert_eq!(read(&speed, true).label, "Speed");
+        // the tray just started: from an earlier run, else the benchmark, else nothing
+        speed = Speed::new();
+        assert!(!read(&speed, false).known);
+        speed.tested = Some(63.0);
+        assert_eq!((read(&speed, false).label.as_str(), read(&speed, false).number.as_str()), ("Benchmark", "63 tok/s"));
+        speed.remembered = Some(51.4);
+        assert_eq!((read(&speed, false).label.as_str(), read(&speed, false).number.as_str()), ("Last speed", "51 tok/s"));
+    }
+
+    #[test]
+    fn bars_can_tell_the_models_part_apart() {
+        use crate::config::{PanelItem, Settings};
+        let (mut s, speed) = example();
+        let mut st = Settings { bar_style: "bars".into(), items: ["vram", "ram", "cpu"].iter().map(|k| PanelItem::new(k, true)).collect(), ..Default::default() };
+        assert!(build(&st, &s, &speed, true, true).bars.iter().all(|b| !b.split && !b.tip.contains("Grey")), "off unless turned on");
+        st.bar_split = true;
+        let v = build(&st, &s, &speed, true, true).bars;
+        assert!((v[0].part - 10.4 / 12.0).abs() < 0.001 && v[0].part < v[0].fraction);
+        assert!(v[0].tip.starts_with("Blue: models, 10.4 GB\nGrey: everything else, 1.0 GB\n"), "{}", v[0].tip);
+        assert!(v[2].tip.starts_with("Blue: models, 9%\nGrey: everything else, 8%\n"), "{}", v[2].tip);
+        // two readings taken a moment apart: never more than the bar itself
+        s.models = Some(crate::sys::Models { vram: 11.9, ram: 40.0, cpu: Some(30.0) });
+        assert!(build(&st, &s, &speed, true, true).bars.iter().all(|b| b.part <= b.fraction + 0.001));
+        // nothing running: all of it is the rest's
+        s.models = None;
+        assert!(build(&st, &s, &speed, false, false).bars.iter().all(|b| b.split && b.part == 0.0));
+        // a reading that isn't shared out stays one colour
+        st.items = vec![PanelItem::new("context", true)];
+        assert!(!build(&st, &s, &speed, true, true).bars[0].split);
+    }
+
+    #[test]
+    fn a_reading_without_data_shows_its_stand_in() {
+        use crate::config::{PanelItem, Settings};
+        let (full, answered) = example();
+        let none = Speed::new();
+        let mut st = Settings { items: vec![PanelItem { other: "cputemp".into(), ..PanelItem::new("cache", false) }], ..Default::default() };
+        let tile = |st: &Settings, s: &Sample, sp: &Speed| build(st, s, sp, true, true).tiles[0].clone();
+        assert_eq!(tile(&st, &full, &answered).label, "Expert cache", "it has data of its own");
+        let t = tile(&st, &full, &none);
+        assert_eq!((t.label.as_str(), t.value.as_str(), t.key.as_str()), ("CPU temp", "58°C", "cache"));
+        // the stand-in has nothing either: the item's own dash
+        let cold = Sample { cpu_temp: None, ..full.clone() };
+        assert_eq!((tile(&st, &cold, &none).label.as_str(), tile(&st, &cold, &none).known), ("Expert cache", false));
+        // the widget follows
+        st.mini_stats = vec!["cache".into()];
+        assert_eq!(build(&st, &full, &none, true, true).mini[0].label, "CPU");
+        // on the panel already: not twice
+        st.items.push(PanelItem::new("cputemp", false));
+        assert_eq!(tile(&st, &full, &none).label, "Expert cache");
+        // a bar takes only what can be a bar
+        st.items = vec![PanelItem { other: "cputemp".into(), ..PanelItem::new("cache", true) }];
+        assert!(st.other_for(&st.items[0]).is_none());
+        st.items[0].other = "cpu".into();
+        st.bar_style = "bars".into();
+        assert_eq!(build(&st, &full, &none, true, true).bars[0].label, "CPU load");
+        // °F stays °F, and an older settings file has no such choice
+        st.items = vec![PanelItem { sub: true, other: "cputemp".into(), ..PanelItem::new("temp", false) }];
+        let off = Sample { gpu: None, ..full.clone() };
+        assert_eq!(tile(&st, &off, &none).value, "136°F");
+        let old: PanelItem = serde_json::from_str(r#"{"key":"cache","bar":false,"sub":false}"#).unwrap();
+        assert_eq!(old, PanelItem::new("cache", false));
     }
 }

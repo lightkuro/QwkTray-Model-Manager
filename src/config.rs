@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::*;
 
+use crate::engine::{Engine, Own};
 use crate::win::wide;
 
 /// No model chosen yet: the first one found is used.
@@ -39,16 +40,66 @@ impl Settings {
         .into()
     }
 
-    /// What a model is called on screen: the user's name for it, else its id ("llama:" dropped).
+    /// Is this text model the default one?
+    pub fn is_default(&self, id: &str) -> bool {
+        self.policy.get(id).is_some_and(|p| p == "keep")
+    }
+
+    /// Make this text model the default one, in place of another ("": none).
+    pub fn set_default(&mut self, id: &str) {
+        let Settings { policy, services, .. } = self;
+        policy.retain(|k, v| v != "keep" || services.iter().any(|s| s.id == *k));
+        if !id.is_empty() {
+            policy.insert(id.to_string(), "keep".into());
+        }
+    }
+
+    /// What the default model does while no other is used. llama.cpp and Basalt have no server without a model, so no
+    /// standby: theirs is offline.
+    pub fn rest(&self, id: &str) -> Rest {
+        match self.default_rest.as_str() {
+            "standby" if !crate::engine::Engine::of(id).ends() => Rest::Standby,
+            "standby" | "offline" => Rest::Offline,
+            _ => Rest::Ready,
+        }
+    }
+
+    /// The default model, and it stays loaded.
+    pub fn stays(&self, id: &str) -> bool {
+        self.is_default(id) && self.rest(id) == Rest::Ready
+    }
+
+    /// Minutes without requests before this text model unloads (0: never; None: its server's own rule).
+    pub fn idle_min_of(&self, id: &str) -> Option<u32> {
+        match self.idle_unload_min {
+            _ if self.stays(id) => Some(0),
+            // "never unload" is for the others: this one has a state to go back to
+            Some(0) if self.is_default(id) => Some(self.default_back_min),
+            m => m,
+        }
+    }
+
+    /// What a model is called on screen: the user's name for it, else its id ("llama:" or "basalt:" dropped).
     pub fn model_label(&self, id: &str) -> String {
         match self.model_names.get(id) {
             Some(n) if !n.trim().is_empty() => n.clone(),
             _ => match self.services.iter().find(|v| v.id == id && !v.label.trim().is_empty()) {
                 Some(v) => v.label.clone(),
-                None => id.strip_prefix(LLAMA_PREFIX).unwrap_or(id).to_string(),
+                None => crate::engine::plain(id).to_string(),
             },
         }
     }
+}
+
+/// What the default text model does while no other is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rest {
+    /// loaded
+    Ready,
+    /// its server is up, without the model
+    Standby,
+    /// nothing runs
+    Offline,
 }
 
 pub struct Paths {
@@ -64,8 +115,8 @@ pub struct Paths {
     pub preset: String,
     /// QwkChat, when it sits next to the tray
     pub chat: PathBuf,
-    /// set when the model in use is a llama.cpp one (preset "llama:<name>")
-    pub llama: Option<LlamaModel>,
+    /// set when the tray starts the model in use itself (preset "llama:<name>" or "basalt:<name>")
+    pub own: Option<Own>,
 }
 
 impl Paths {
@@ -88,7 +139,7 @@ impl Paths {
             preset: String::new(),
             // QwkChat, or by its name before it was renamed
             chat: Some(app_dir.join("QwkChat.exe")).filter(|p| p.is_file()).unwrap_or_else(|| app_dir.join("QwenChat.exe")),
-            llama: None,
+            own: None,
         };
         p.use_preset(PRESET);
         p
@@ -104,21 +155,26 @@ impl Paths {
         self.opencode = if s.may_look(crate::setup::OPENCODE) { crate::setup::opencode() } else { PathBuf::new() };
     }
 
-    /// Point at another launch preset: its config file and port.
-    /// Point at a model by its list name: a Strata preset, or "llama:<name>" from Settings' llama.cpp models.
+    /// Point at a model by its list name: a Strata preset, or one of the settings' own ("llama:<name>", "basalt:<name>").
     pub fn use_model(&mut self, name: &str, s: &Settings) {
-        if let Some(m) = name.strip_prefix(LLAMA_PREFIX).and_then(|n| s.llama_models.iter().find(|m| m.name == n)) {
+        if let Some(m) = Own::find(name, s) {
             self.preset = name.to_string();
-            self.port = m.port;
-            self.llama = Some(m.clone());
+            self.port = m.port();
+            self.own = Some(m);
             return;
         }
-        self.use_preset(if name.starts_with(LLAMA_PREFIX) { PRESET } else { name });
+        self.use_preset(if Engine::of(name).ends() { PRESET } else { name });
         self.port = s.strata_port; // passed as --port at each start
     }
 
+    /// Who runs the model in use.
+    pub fn engine(&self) -> Engine {
+        self.own.as_ref().map(Own::engine).unwrap_or_default()
+    }
+
+    /// Point at one of Strata's launch presets: its config file and port.
     pub fn use_preset(&mut self, name: &str) {
-        self.llama = None;
+        self.own = None;
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
         self.launch_cfg = local.join(format!(r"Strata\launch\{name}.json"));
         self.port = std::fs::read_to_string(&self.launch_cfg)
@@ -132,6 +188,7 @@ impl Paths {
 }
 
 pub const LLAMA_PREFIX: &str = "llama:";
+pub const BASALT_PREFIX: &str = "basalt:";
 
 /// A GGUF model run by llama.cpp's llama-server (Settings › General › llama.cpp models).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -204,6 +261,32 @@ impl LlamaModel {
             }
             _ => {}
         }
+    }
+}
+
+/// A model in Basalt's own file format, run by Basalt (Settings › Models › Basalt).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct BasaltModel {
+    pub name: String,
+    pub file: PathBuf,
+    /// context in tokens
+    pub ctx: u32,
+    pub port: u16,
+    /// how the context is stored: "" (Basalt's default), "compact" (8 bits, about half the memory), or one of Basalt's
+    /// own values for `kv`
+    pub kv: String,
+    /// which of its drafters writes ahead: "" (Basalt picks), dflash2, dmtp, mtp
+    pub drafter: String,
+    /// read pictures, when the file has the part for it
+    pub vision: bool,
+    /// more of Basalt's settings for this model, by their names there; edited in tray-settings.json
+    pub options: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Default for BasaltModel {
+    fn default() -> Self {
+        Self { name: String::new(), file: PathBuf::new(), ctx: 65536, port: 8110, kv: String::new(), drafter: String::new(), vision: false, options: Default::default() }
     }
 }
 
@@ -354,7 +437,7 @@ pub struct ItemKind {
     pub sub_default: bool,
 }
 
-pub const ITEMS: [ItemKind; 13] = [
+pub const ITEMS: [ItemKind; 15] = [
     ItemKind { key: "vram", label: "VRAM", can_bar: true, sub: "Size", sub_default: true },
     ItemKind { key: "ram", label: "RAM", can_bar: true, sub: "Size", sub_default: true },
     ItemKind { key: "context", label: "Context", can_bar: true, sub: "Size", sub_default: true },
@@ -365,6 +448,8 @@ pub const ITEMS: [ItemKind; 13] = [
     ItemKind { key: "perf", label: "Performance", can_bar: true, sub: "tok/s", sub_default: false },
     ItemKind { key: "temp", label: "GPU temp", can_bar: false, sub: "°F", sub_default: false },
     ItemKind { key: "hotspot", label: "GPU hotspot", can_bar: false, sub: "°F", sub_default: false },
+    ItemKind { key: "cpu", label: "CPU load", can_bar: true, sub: "", sub_default: false },
+    ItemKind { key: "cputemp", label: "CPU temp", can_bar: false, sub: "°F", sub_default: false },
     ItemKind { key: "last", label: "Last request", can_bar: false, sub: "Clock", sub_default: false },
     ItemKind { key: "requests", label: "Requests", can_bar: false, sub: "", sub_default: false },
     ItemKind { key: "uptime", label: "Uptime", can_bar: false, sub: "", sub_default: false },
@@ -385,11 +470,14 @@ pub struct PanelItem {
     pub bar: bool,
     /// the item's own option (ItemKind::sub)
     pub sub: bool,
+    /// the reading shown in its place while it has nothing to show ("": none)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub other: String,
 }
 
 impl PanelItem {
     pub fn new(key: &str, bar: bool) -> Self {
-        PanelItem { key: key.into(), bar, sub: kind(key).map(|k| k.sub_default).unwrap_or(false) }
+        PanelItem { key: key.into(), bar, sub: kind(key).map(|k| k.sub_default).unwrap_or(false), other: String::new() }
     }
 }
 
@@ -411,9 +499,11 @@ pub struct Settings {
     pub bar_style: String,
     /// how the small bars sit: stack (one per line), row (side by side), pie (rings side by side)
     pub small_style: String,
+    /// the bars show the models' part in a colour of its own, apart from everything else's
+    pub bar_split: bool,
     /// with the panel kept open: a − button shrinks it to a small widget in the same spot
     pub mini_widget: bool,
-    /// what the widget shows (at most 2): status, vram, ram, context, speed, temp, last, shared
+    /// what the widget shows (at most 2): see MINI_KEYS
     pub mini_stats: Vec<String>,
     /// the widget's shape: row (logo, status and readings in a line), square (stacked), icon (the logo and dot only)
     pub mini_shape: String,
@@ -461,7 +551,10 @@ pub struct Settings {
     pub folder_skip: Vec<PathBuf>,
     /// where llama-server.exe is
     pub llama_dir: PathBuf,
-    /// where "Get a model" puts what it downloads, a folder each
+    /// models run with Basalt, listed after those; and Basalt's folder (the one with `bin` and `serve` in it)
+    pub basalt_models: Vec<BasaltModel>,
+    pub basalt_dir: PathBuf,
+    /// where Settings › Installs puts what it downloads, a folder each
     pub models_dir: PathBuf,
     /// downloads that were started and aren't finished
     pub get_unfinished: Vec<crate::get::Plan>,
@@ -485,6 +578,28 @@ pub struct Settings {
     /// the port Strata serves on, passed as --port at each start (llama.cpp models have their own)
     pub strata_port: u16,
     pub share_lan: bool,
+    /// Multi-device sharing (partner.rs): lend this PC's card to the paired one (paused: not for now), use that one's, reach each other over Tailscale too, the port for it,
+    /// and the one Tailscale passes on now
+    pub two_lend: bool,
+    pub two_paused: bool,
+    pub two_use: bool,
+    /// the models the other PC may use, by id (None: all, new ones too)
+    pub two_only: Option<Vec<String>>,
+    /// reach each other over Tailscale / over the local network
+    pub two_tailnet: bool,
+    pub two_lan: bool,
+    /// a server: who goes first here | turns ("": turns while it only serves, else this PC)
+    pub two_first: String,
+    /// this PC first: the card is lent once nobody here used a model for this many minutes
+    pub two_quiet_min: u32,
+    /// a server that uses the other PC too sends a request there: sooner (when it's done sooner there) | busy (when this
+    /// PC is busy) | always (whenever that one can)
+    pub two_send: String,
+    /// a client: wait while the other PC is busy (else the app is told), and run requests here while it can't be reached
+    pub two_wait: bool,
+    pub two_fallback: bool,
+    pub two_port: u16,
+    pub two_served: Option<u16>,
     /// ports the tray asked Tailscale to forward, so it can take them back (Tailscale keeps them across restarts)
     pub tailnet_served: Vec<u16>,
     /// Set once the tray has added itself to startup, so turning it off (here or in Task Manager) sticks.
@@ -497,6 +612,8 @@ pub struct Settings {
     pub setups: BTreeMap<String, Vec<crate::setups::Setup>>,
     /// how long starting and loading each model took ("loading|model" -> seconds), for the progress bar
     pub load_secs: BTreeMap<String, f32>,
+    /// how fast each model's last answer was (tok/s), to show while it isn't loaded
+    pub last_speeds: BTreeMap<String, f64>,
     /// the gateway: one 127.0.0.1 port for every model (text, voice, image); 0 turns it off
     pub gateway_port: u16,
     /// answer on Ollama's usual port too (None: yes, unless Ollama itself is installed)
@@ -506,6 +623,8 @@ pub struct Settings {
     pub hold_secs: u32,
     /// one app at a time: a model an app is using is never pushed out by another until it's done (see turns.rs)
     pub one_app: bool,
+    /// apps may load a model with another context than it's set to
+    pub apps_ctx: bool,
     /// apps may see which other apps use the models, and when
     pub share_usage: bool,
     /// the image app used when a request doesn't name one ("": the first)
@@ -519,10 +638,22 @@ pub struct Settings {
     /// where the model packs are: the extensions folder next to the settings
     #[serde(skip)]
     pub packs_dir: PathBuf,
-    /// optional modules: llama, folders, gateway, services, mcp, sharing, hotspot (None: not chosen yet)
+    /// save nothing: the file there can't be read, and couldn't be copied
+    #[serde(skip)]
+    pub hold: bool,
+    /// optional modules: llama, basalt, folders, gateway, services, mcp, sharing, hotspot, two (None: not chosen yet)
     pub extensions: Option<BTreeMap<String, bool>>,
-    /// per model id (text or service): auto (load on request, unload when idle or for another model) | keep | manual
+    /// add-ons that were turned on, by their folder's name (addons.rs)
+    pub addons: BTreeMap<String, crate::addons::Grant>,
+    /// per model id (text or service): auto (load on request, unload when idle or for another model) | keep | manual.
+    /// "keep" on a text model makes it the default one (one at most): it comes back after others (`default_rest`).
     pub policy: BTreeMap<String, String>,
+    /// what the default text model does while no other is used: ready (loaded) | standby | offline
+    pub default_rest: String,
+    /// the lists of chat models: "" as added | name | size | context | speed, with "-" before it the other way around
+    pub model_sort: String,
+    /// the default text model comes back after this many minutes without use of another model
+    pub default_back_min: u32,
     /// per model id: minutes without requests before an auto model unloads (0: never); unset: 10
     pub idle_min: BTreeMap<String, u32>,
     /// per text model id: the "large" mark (loading it clears everything else); unset: from its size
@@ -561,7 +692,7 @@ impl Default for Settings {
             items: vec![
                 PanelItem::new("vram", true),
                 PanelItem::new("ram", true),
-                PanelItem { key: "speed".into(), bar: false, sub: true },
+                PanelItem::new("speed", false),
                 PanelItem::new("requests", false),
                 PanelItem::new("temp", false),
                 PanelItem::new("cache", false),
@@ -571,6 +702,7 @@ impl Default for Settings {
             ],
             bar_style: "main".into(),
             small_style: "row".into(),
+            bar_split: false,
             mini_widget: true,
             mini_stats: vec!["status".into()],
             mini_shape: "row".into(),
@@ -596,12 +728,15 @@ impl Default for Settings {
             look_for: None,
             setups: BTreeMap::new(),
             load_secs: BTreeMap::new(),
+            last_speeds: BTreeMap::new(),
             thinking: None,
             thinking_cap: 0,
             llama_models: vec![],
             model_folders: vec![],
             folder_skip: vec![],
             llama_dir: PathBuf::from(r"C:\llama.cpp"),
+            basalt_models: vec![],
+            basalt_dir: PathBuf::new(),
             models_dir: PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(r"QwkTray\Models"),
             get_unfinished: vec![],
             model_names: BTreeMap::new(),
@@ -614,18 +749,37 @@ impl Default for Settings {
             share_tailnet: false,
             strata_port: 8080,
             share_lan: false,
+            two_lend: true,
+            two_paused: false,
+            two_use: true,
+            two_only: None,
+            two_tailnet: true,
+            two_lan: true,
+            two_first: String::new(),
+            two_quiet_min: 1,
+            two_send: "sooner".into(),
+            two_wait: true,
+            two_fallback: false,
+            two_port: crate::gateway::partner::PORT,
+            two_served: None,
             tailnet_served: vec![],
             gateway_port: 8090,
             ollama: None,
             hold_secs: 5,
             one_app: false,
+            apps_ctx: true,
             share_usage: true,
             default_image: String::new(),
             services: vec![],
             legacy_services: None,
             packs_dir: PathBuf::new(),
+            hold: false,
             extensions: None,
+            addons: BTreeMap::new(),
             policy: BTreeMap::new(),
+            default_back_min: 5,
+            default_rest: "ready".into(),
+            model_sort: String::new(),
             idle_min: BTreeMap::new(),
             large: BTreeMap::new(),
             comfy_workflow: "default".into(),
@@ -661,6 +815,21 @@ impl Settings {
         self.llama_models.iter().filter(move |m| llama && (m.source.is_empty() || folders))
     }
 
+    /// The Basalt models in use: none with that module off.
+    pub fn basalt_shown(&self) -> impl Iterator<Item = &BasaltModel> {
+        let on = self.ext("basalt");
+        self.basalt_models.iter().filter(move |_| on)
+    }
+
+    /// A port no model has yet, from `from` on.
+    pub fn free_port(&self, from: u16) -> u16 {
+        let taken = |p: u16| {
+            self.llama_models.iter().any(|m| m.port == p) || self.basalt_models.iter().any(|m| m.port == p) || self.services.iter().any(|v| v.port == p)
+                || [self.strata_port, self.gateway_port, self.two_port].contains(&p)
+        };
+        (from..).find(|p| !taken(*p)).unwrap_or(from)
+    }
+
     pub fn set_ext(&mut self, key: &str, on: bool) {
         self.extensions.get_or_insert_with(BTreeMap::new).insert(key.to_string(), on);
     }
@@ -670,21 +839,117 @@ impl Settings {
         key != "hotspot" || self.ext("hotspot")
     }
 
+    /// What to show in a reading's place while it has nothing to show. Not something the panel shows anyway, and a
+    /// bar's has to be one that can be a bar.
+    pub fn other_for(&self, item: &PanelItem) -> Option<&'static ItemKind> {
+        self.others_for(item).into_iter().find(|k| k.key == item.other)
+    }
+
+    /// Everything that could be shown in a reading's place.
+    pub fn others_for(&self, item: &PanelItem) -> Vec<&'static ItemKind> {
+        let taken = |key: &str| self.items.iter().any(|i| self.shows(&i.key) && (i.key == key || (i.key != item.key && i.other == key)));
+        ITEMS.iter().filter(|k| self.shows(k.key) && !taken(k.key) && (k.can_bar || !item.bar)).collect()
+    }
+
+    /// The other PC may use this one's card now, as far as the settings go.
+    pub fn lends(&self) -> bool {
+        self.two_lend && !self.two_paused
+    }
+
+    /// The other PC may use this model.
+    pub fn two_shares(&self, id: &str) -> bool {
+        self.two_only.as_ref().is_none_or(|l| l.iter().any(|m| m == id))
+    }
+
+    /// Settings › Multi-device › Models it can use: "all", "none", or one model's id to switch. `ids`: every model here.
+    /// Once some are picked, a model added later isn't shared until it's picked too.
+    pub fn two_choose(&mut self, what: &str, ids: &[String]) {
+        self.two_only = match what {
+            "all" => None,
+            "none" => Some(vec![]),
+            id => {
+                let on = !self.two_shares(id);
+                let l: Vec<String> = ids.iter().filter(|m| if m.as_str() == id { on } else { self.two_shares(m) }).cloned().collect();
+                (l.len() < ids.len()).then_some(l)
+            }
+        };
+    }
+
+    /// The other PC's requests take turns with those of the apps here; else this PC goes first.
+    pub fn two_turns(&self) -> bool {
+        match self.two_first.as_str() {
+            "turns" => true,
+            "here" => false,
+            _ => !self.two_use,
+        }
+    }
+
+    /// This PC's part in multi-device sharing: server (only lends its card), client (only uses the other one), both (a
+    /// server that uses the other one too).
+    pub fn two_mode(&self) -> &'static str {
+        match (self.two_lend, self.two_use) {
+            (true, false) => "server",
+            (false, true) => "client",
+            _ => "both",
+        }
+    }
+
+    pub fn set_two_mode(&mut self, mode: &str) {
+        (self.two_lend, self.two_use) = (mode != "client", mode != "server");
+        self.two_paused = false;
+    }
+
+    /// Remember how fast a model's last answer was. True when that's news (to the whole tok/s).
+    pub fn learn_speed(&mut self, id: &str, tok_s: f64) -> bool {
+        let old = self.last_speeds.insert(id.to_string(), tok_s);
+        old.map(f64::round) != Some(tok_s.round())
+    }
+
+    /// The settings in a file; Err says why they can't be read. (Notepad and PowerShell may put a mark at the start.)
+    fn read(path: &Path) -> Result<Settings, String> {
+        let b = std::fs::read(path).map_err(|e| e.to_string())?;
+        serde_json::from_slice(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).map_err(|e| e.to_string())
+    }
+
+    /// Before the first `load`: a settings file that can't be read is copied, as the next save would write over it.
+    /// Says what's wrong with it, and the copy's name (None: it couldn't be copied, so nothing may be saved).
+    pub fn rescue(path: &Path) -> Option<(String, Option<String>)> {
+        if !path.exists() {
+            return None;
+        }
+        // another program may have it open for a moment
+        for _ in 0..10 {
+            if std::fs::read(path).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let why = Self::read(path).err()?;
+        let day = crate::win::today();
+        let copy = (1..1000)
+            .map(|n| if n == 1 { format!("tray-settings.damaged-{day}.json") } else { format!("tray-settings.damaged-{day}-{n}.json") })
+            .find(|n| !path.with_file_name(n).exists())
+            .filter(|n| std::fs::copy(path, path.with_file_name(n)).is_ok());
+        Some((why, copy))
+    }
+
     pub fn load(path: &Path) -> Self {
         let existed = path.is_file();
-        let mut s: Settings = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut s = Self::read(path).unwrap_or_default();
         if !existed {
             s.look_for = Some(vec![]); // nothing until the first-run page is told what
         } else if s.look_for.is_none() {
             s.setup_done = true; // set up before that page existed
         }
         s.packs_dir = path.parent().map(|d| d.join("extensions")).unwrap_or_else(|| PathBuf::from("extensions"));
-        // the modules: a setup from before they existed keeps everything it used; a fresh one starts with only the core
+        // the modules: a setup from before they existed keeps everything it used; a fresh one starts with the core
+        // and the gateway (only programs on this PC reach it, and apps need it)
         if s.extensions.is_none() {
             let on = existed;
             let mut m = BTreeMap::new();
             m.insert("llama".to_string(), on && !s.llama_models.is_empty());
-            for k in ["gateway", "services", "mcp", "sharing"] {
+            m.insert("gateway".to_string(), true);
+            for k in ["services", "mcp", "sharing"] {
                 m.insert(k.to_string(), on);
             }
             // new module: always starts off, even for a setup from before modules
@@ -773,6 +1038,9 @@ impl Settings {
         });
     }
     pub fn save(&self, path: &Path) {
+        if self.hold {
+            return;
+        }
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, s);
         }
@@ -881,6 +1149,31 @@ pub fn refresh_autostart_path(exe: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_default_model_does_when_idle() {
+        let mut s = Settings::default();
+        s.services = default_services();
+        let voice = s.services[0].id.clone();
+        s.policy.insert(voice.clone(), "keep".into());
+        s.policy.insert("a".into(), "keep".into());
+        s.set_default("llama:b");
+        assert!(!s.is_default("a") && s.is_default("llama:b") && s.policy[&voice] == "keep", "one default model; a voice kept loaded stays");
+        assert!(s.stays("llama:b"), "as it was before there was a choice");
+        assert_eq!((s.idle_min_of("llama:b"), s.idle_min_of("a")), (Some(0), s.idle_unload_min));
+        // llama.cpp has no server without a model
+        for (set, strata, llama) in [("standby", Rest::Standby, Rest::Offline), ("offline", Rest::Offline, Rest::Offline), ("", Rest::Ready, Rest::Ready)] {
+            s.default_rest = set.into();
+            assert_eq!((s.rest("a"), s.rest("llama:b")), (strata, llama));
+        }
+        s.default_rest = "offline".into();
+        s.idle_unload_min = Some(30);
+        assert_eq!(s.idle_min_of("llama:b"), Some(30));
+        s.idle_unload_min = Some(0);
+        assert_eq!((s.idle_min_of("llama:b"), s.idle_min_of("a")), (Some(s.default_back_min), Some(0)), "\"never\" is for the others");
+        s.set_default("");
+        assert!(!s.is_default("llama:b") && s.policy[&voice] == "keep");
+    }
 
     #[test]
     fn each_state_has_its_own_word() {
