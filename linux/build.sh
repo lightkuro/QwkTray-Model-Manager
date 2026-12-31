@@ -37,25 +37,27 @@ mkdir -p "$out"
 
 # ---- the programs, without this PC's folder names in them (as tools/release.ps1 does on Windows)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+flags="" c=""
+# (the last one that fits is used, so the most general comes first. The same for both, so that they share what's compiled)
+for m in "$HOME=home" "$cargo_home=cargo" "$root=qwktray" "$chat=qwkchat" "$target=target"; do
+    flags+="--remap-path-prefix=$m"$'\x1f'
+    c+=" -ffile-prefix-map=$m"
+done
 make_one() { # <project> <program>
-    local p=$1 m flags="" c=""
-    # (the last one that fits is used, so the most general comes first)
-    for m in "$HOME=home" "$cargo_home=cargo" "$p=." "$target=target"; do
-        flags+="--remap-path-prefix=$m"$'\x1f'
-        c+=" -ffile-prefix-map=$m"
-    done
     CARGO_ENCODED_RUSTFLAGS=${flags%$'\x1f'} CFLAGS="${CFLAGS:-}$c" CXXFLAGS="${CXXFLAGS:-}$c" \
-        cargo build --release --locked --manifest-path "$p/Cargo.toml" --target-dir "$target" --bin "$2"
+        cargo build --release --locked --manifest-path "$1/Cargo.toml" --target-dir "$target" --bin "$2"
 }
 if [ -n "$build" ]; then
     make_one "$root" QwkTray
     make_one "$chat" QwkChat
 fi
 for b in QwkTray QwkChat; do
-    if [ "$HOME" != / ] && grep -qaF "$HOME/" "$target/release/$b"; then
-        echo "$b still has $HOME in it" >&2
-        exit 1
-    fi
+    for d in "$cargo_home/" "$root/" "$chat/" "$target/"; do
+        if grep -qaF "$d" "$target/release/$b"; then
+            echo "$b still has $d in it" >&2
+            exit 1
+        fi
+    done
 done
 
 # ---- one folder with everything, that the three packages are made from (a new one each time, gone at the end)
@@ -90,7 +92,7 @@ cat > "$work/deb/DEBIAN/control" <<CONTROL
 Package: qwktray
 Version: $version
 Architecture: amd64
-Maintainer: Lightkuro <lightkuro@users.noreply.github.com>
+Maintainer: Lightkuro <37009769+lightkuro@users.noreply.github.com>
 Section: utils
 Priority: optional
 Installed-Size: $(du -sk "$usr" | cut -f1)
