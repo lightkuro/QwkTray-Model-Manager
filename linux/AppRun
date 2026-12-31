@@ -1,0 +1,8 @@
+#!/bin/sh
+# What an AppImage starts: QwkTray, or the program named first (they start each other this way).
+here=$(dirname "$(readlink -f "$0")")
+case "${1:-}" in
+    qwkchat|qwktray) name=$1; shift ;;
+    *) name=qwktray ;;
+esac
+exec "$here/usr/bin/$name" "$@"

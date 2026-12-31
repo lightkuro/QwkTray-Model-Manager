@@ -15,7 +15,7 @@ use crate::strata::{Metrics, Req, Server, raw};
 const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 
 pub fn server_exe(dir: &Path) -> PathBuf {
-    dir.join("llama-server.exe")
+    dir.join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })
 }
 
 /// 200: ready; 503: up, still loading the model.
@@ -58,7 +58,7 @@ pub fn args(m: &LlamaModel) -> Vec<String> {
 
 /// Start llama-server for `m` (returns at once; it loads in the background, /health says 503 until ready).
 pub fn start(dir: &Path, m: &LlamaModel, log_dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
     let exe = server_exe(dir);
     if !exe.is_file() {
         return Err(format!("{} isn't there", exe.display()));
@@ -128,6 +128,18 @@ fn last_line(log: &Path) -> String {
         .unwrap_or_else(|| "llama-server stopped".into())
 }
 
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    crate::linux::proc::runs(pid) && crate::sys::process_name(pid).as_deref() == Some("llama-server")
+}
+
+/// End `pid` if it is a llama-server (a stale pid file must not end some other program).
+#[cfg(unix)]
+fn kill(pid: u32) -> bool {
+    alive(pid) && crate::linux::proc::kill(pid)
+}
+
+#[cfg(windows)]
 fn image_is_llama(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
     let mut buf = [0u16; 520];
@@ -137,6 +149,7 @@ fn image_is_llama(h: windows_sys::Win32::Foundation::HANDLE) -> bool {
         && String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase().ends_with(r"\llama-server.exe")
 }
 
+#[cfg(windows)]
 fn alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -151,6 +164,7 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+#[cfg(windows)]
 /// End `pid` if it is a llama-server (a stale pid file must not end some other program).
 fn kill(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;

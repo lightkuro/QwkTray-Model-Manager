@@ -2,10 +2,22 @@
 //! performance counters Task Manager uses), the card's name and size (its driver's registry entry), system RAM.
 //! GPU temperature and load come from Strata while Qwen runs.
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Performance::*;
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+#[cfg(windows)]
 use crate::win::wide;
+
+// Linux' own readings, with the same names
+#[cfg(unix)]
+pub use crate::linux::{proc::ended, sys::{GpuCounters, gpu_card, peer_process, port_owner, proc_info, process_name, ram, started_at}};
+#[cfg(unix)]
+use crate::linux::sys::proc_work;
+/// (Linux' list has connections of both kinds)
+#[cfg(unix)]
+pub use crate::linux::sys::peer_process as peer_process6;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Gpu {
@@ -42,6 +54,14 @@ impl CpuLoad {
     }
 
     fn load(&mut self, procs: Vec<(u32, u64)>) -> Option<f64> {
+        #[cfg(unix)]
+        return crate::linux::sys::cpu_times().and_then(|(idle, all)| self.take(idle, all, procs));
+        #[cfg(windows)]
+        self.load_from_windows(procs)
+    }
+
+    #[cfg(windows)]
+    fn load_from_windows(&mut self, procs: Vec<(u32, u64)>) -> Option<f64> {
         use windows_sys::Win32::Foundation::FILETIME;
         let mut t: [FILETIME; 3] = unsafe { std::mem::zeroed() };
         let [idle, kernel, user] = &mut t;
@@ -76,6 +96,7 @@ pub struct Ram {
     pub total: f64,
 }
 
+#[cfg(windows)]
 pub fn ram() -> Ram {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -93,6 +114,7 @@ pub fn gpu_info() -> Option<(String, f64)> {
     Some((name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "").replace("AMD Radeon ", "Radeon "), gib))
 }
 
+#[cfg(windows)]
 /// The same card with its full name, and its driver's version as Windows writes it.
 pub fn gpu_card() -> Option<(String, f64, String)> {
     use windows_sys::Win32::System::Registry::*;
@@ -155,6 +177,7 @@ pub struct Models {
 /// The programs of the loaded voice and image models (the text model's engine is known by its name).
 pub static SERVICE_PIDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
+#[cfg(windows)]
 /// A process's RAM in use (GiB) and the CPU time it has had (100 ns, all cores).
 fn proc_work(pid: u32) -> Option<(f64, u64)> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
@@ -175,6 +198,7 @@ fn proc_work(pid: u32) -> Option<(f64, u64)> {
     }
 }
 
+#[cfg(windows)]
 /// Windows' GPU memory counters, per card and per process: cheap to read every few seconds.
 pub struct GpuCounters {
     query: PDH_HQUERY,
@@ -185,8 +209,10 @@ pub struct GpuCounters {
     names: std::collections::HashMap<u32, bool>,
 }
 
+#[cfg(windows)]
 unsafe impl Send for GpuCounters {}
 
+#[cfg(windows)]
 /// (instance name, value) for every instance of a wildcard counter.
 unsafe fn read_array(counter: PDH_HCOUNTER) -> Vec<(String, i64)> {
     unsafe {
@@ -214,11 +240,13 @@ unsafe fn read_array(counter: PDH_HCOUNTER) -> Vec<(String, i64)> {
     }
 }
 
+#[cfg(windows)]
 /// "pid_20844_luid_..." -> 20844
 fn pid_of(instance: &str) -> Option<u32> {
     instance.strip_prefix("pid_")?.split('_').next()?.parse().ok()
 }
 
+#[cfg(windows)]
 fn is_engine(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
@@ -238,8 +266,10 @@ fn is_engine(pid: u32) -> bool {
     }
 }
 
+#[cfg(windows)]
 const GIB: f64 = (1u64 << 30) as f64;
 
+#[cfg(windows)]
 impl GpuCounters {
     /// The text model engines seen in the last reading.
     pub fn engines(&self) -> Vec<u32> {
@@ -302,12 +332,14 @@ impl GpuCounters {
     }
 }
 
+#[cfg(windows)]
 impl Drop for GpuCounters {
     fn drop(&mut self) {
         unsafe { PdhCloseQuery(self.query) };
     }
 }
 
+#[cfg(windows)]
 /// The process listening on a local TCP port (IPv4), from Windows' connection table: no request to the server.
 pub fn port_owner(port: u16) -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
@@ -329,6 +361,7 @@ pub fn port_owner(port: u16) -> Option<u32> {
     rows.iter().find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port).map(|r| r.dwOwningPid)
 }
 
+#[cfg(windows)]
 /// The process at the other end of a connection on this PC: the one whose own port is `theirs`, connected to `ours`.
 pub fn peer_process(theirs: u16, ours: u16) -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS};
@@ -350,6 +383,7 @@ pub fn peer_process(theirs: u16, ours: u16) -> Option<u32> {
     rows.iter().find(|r| port(r.dwLocalPort) == theirs && port(r.dwRemotePort) == ours).map(|r| r.dwOwningPid).filter(|p| *p != 0)
 }
 
+#[cfg(windows)]
 /// The same for a connection to this PC's IPv6 address, ::1.
 pub fn peer_process6(theirs: u16, ours: u16) -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS};
@@ -371,6 +405,7 @@ pub fn peer_process6(theirs: u16, ours: u16) -> Option<u32> {
     rows.iter().find(|r| port(r.dwLocalPort) == theirs && port(r.dwRemotePort) == ours).map(|r| r.dwOwningPid).filter(|p| *p != 0)
 }
 
+#[cfg(windows)]
 /// A process's program name, without ".exe".
 pub fn process_name(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -389,6 +424,16 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Rust opens every socket so that programs started later don't get it (close-on-exec): nothing to do on Linux.
+#[cfg(unix)]
+pub fn keep_private<S>(_s: &S) {}
+
+#[cfg(unix)]
+pub fn clone_private(s: &std::net::TcpStream) -> std::io::Result<std::net::TcpStream> {
+    s.try_clone()
+}
+
+#[cfg(windows)]
 /// Keep a socket out of the programs this one starts. Windows gives a new program a copy of every inheritable handle,
 /// accepted connections included: the app at the other end then never sees its connection close.
 pub fn keep_private(s: &impl std::os::windows::io::AsRawSocket) {
@@ -396,6 +441,7 @@ pub fn keep_private(s: &impl std::os::windows::io::AsRawSocket) {
     unsafe { SetHandleInformation(s.as_raw_socket() as usize as HANDLE, HANDLE_FLAG_INHERIT, 0) };
 }
 
+#[cfg(windows)]
 /// A second handle to a connection, kept private too: Windows makes copies inheritable even when the original isn't.
 pub fn clone_private(s: &std::net::TcpStream) -> std::io::Result<std::net::TcpStream> {
     let c = s.try_clone()?;
@@ -403,6 +449,7 @@ pub fn clone_private(s: &std::net::TcpStream) -> std::io::Result<std::net::TcpSt
     Ok(c)
 }
 
+#[cfg(windows)]
 /// A process's private memory (GiB) and how long it has run (seconds).
 pub fn proc_info(pid: u32) -> Option<(f64, f64)> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
@@ -431,6 +478,7 @@ pub fn proc_info(pid: u32) -> Option<(f64, f64)> {
     }
 }
 
+#[cfg(windows)]
 /// When a process started (Windows' own clock), to tell it from a later one with the same id.
 pub fn started_at(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
@@ -447,6 +495,7 @@ pub fn started_at(pid: u32) -> Option<u64> {
     }
 }
 
+#[cfg(windows)]
 /// Wait until a process has ended, at most this long. False: it's still there.
 pub fn ended(pid: u32, within: std::time::Duration) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
@@ -468,7 +517,7 @@ mod tests {
 
     #[test]
     fn waits_until_a_process_has_ended() {
-        let mut p = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut p = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" }).args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"] }).stdout(std::process::Stdio::null()).spawn().unwrap();
         let ms = std::time::Duration::from_millis;
         assert!(!ended(p.id(), ms(100)), "still running");
         p.kill().unwrap();
@@ -488,6 +537,21 @@ mod tests {
     }
 
     /// A program started while a request is open doesn't get its connection.
+    #[cfg(unix)]
+    #[test]
+    fn copies_of_connections_stay_private() {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (a, _) = l.accept().unwrap();
+        let copy = clone_private(&a).unwrap();
+        for s in [&a, &copy] {
+            assert_ne!(unsafe { libc::fcntl(s.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        }
+    }
+
+    /// A program started while a request is open doesn't get its connection.
+    #[cfg(windows)]
     #[test]
     fn copies_of_connections_stay_private() {
         use std::os::windows::io::AsRawSocket;

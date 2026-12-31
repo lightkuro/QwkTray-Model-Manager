@@ -13,6 +13,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
 const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
@@ -47,8 +48,11 @@ fn bad(why: &str) -> io::Error {
 
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
+    #[cfg(unix)]
+    let rc = if crate::linux::net::random(&mut b) { 0 } else { 1 };
+    #[cfg(windows)]
     let rc = unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), N as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
-    assert!(rc == 0, "Windows gave no random numbers"); // never go on with a secret that isn't one
+    assert!(rc == 0, "the system gave no random numbers"); // never go on with a secret that isn't one
     b
 }
 
@@ -89,21 +93,34 @@ pub fn code_secret(code: &str) -> Option<Secret> {
     let code = read_code(code)?;
     let mut out = [0u8; 32];
     let text = format!("QwkTray pairing 1 {code}");
+    #[cfg(unix)]
+    let rc = {
+        let hash = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        out.copy_from_slice(hash.as_ref());
+        0
+    };
+    #[cfg(windows)]
     let rc = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, text.as_ptr(), text.len() as u32, out.as_mut_ptr(), 32) };
     (rc == 0).then_some(out)
 }
 
+#[cfg(unix)]
+pub use crate::linux::keyring::{seal, unseal};
+
 // ---- keeping the secret -------------------------------------------------------------------------------------------
 
+#[cfg(windows)]
 /// Encrypt for this Windows user (DPAPI), so a copied settings folder doesn't let anyone in.
 pub fn seal(data: &[u8]) -> Option<Vec<u8>> {
     dpapi(data, true)
 }
 
+#[cfg(windows)]
 pub fn unseal(data: &[u8]) -> Option<Vec<u8>> {
     dpapi(data, false)
 }
 
+#[cfg(windows)]
 fn dpapi(data: &[u8], seal: bool) -> Option<Vec<u8>> {
     unsafe {
         let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };

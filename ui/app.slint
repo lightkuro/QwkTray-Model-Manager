@@ -261,6 +261,10 @@ export struct PinRow {
 
 
 export global Bridge {
+    // running on Linux: some words differ, and so do the fonts there are
+    in property <bool> linux;
+    in property <string> font: "Segoe UI Variable Text";
+    in property <string> title-font: "Segoe UI Variable Display";
     // ready | unloaded | loading | starting | stopping | restarting | unloading | down | error
     in property <string> status: "down";
     in property <string> status-tip;
@@ -995,7 +999,7 @@ component MainBar inherits Rectangle {
                 font-size: root.mini ? 13px : 20px;
                 font-weight: 700;
                 vertical-alignment: bottom;
-                font-family: "Segoe UI Variable Display";
+                font-family: Bridge.title-font;
             }
             Text {
                 text: root.info.total;
@@ -1772,8 +1776,8 @@ component StartCard inherits VerticalLayout {
     Card {
         VerticalLayout {
             SettingRow {
-                title: "Start with Windows";
-                tip: "Windows lists it in Task Manager › Startup apps too.";
+                title: Bridge.linux ? "Start at login" : "Start with Windows";
+                tip: Bridge.linux ? "Your desktop's own list of startup apps has it too." : "Windows lists it in Task Manager › Startup apps too.";
                 on: Bridge.opt-autostart;
                 toggled(v) => { Bridge.toggle("autostart", v); }
             }
@@ -2494,7 +2498,7 @@ component GhostPart inherits VerticalLayout {
 
 component ModelOutline inherits VerticalLayout {
     spacing: 14px;
-    Text { text: "Model settings"; color: Theme.muted; font-size: 15px; font-weight: 600; font-family: "Segoe UI Variable Display"; height: 32px; vertical-alignment: center; }
+    Text { text: "Model settings"; color: Theme.muted; font-size: 15px; font-weight: 600; font-family: Bridge.title-font; height: 32px; vertical-alignment: center; }
     Text { text: "Click a model in the list to change these."; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
     VerticalLayout {
         spacing: 14px;
@@ -2974,7 +2978,7 @@ component GuideView inherits VerticalLayout {
         VerticalLayout {
             padding: 16px;
             spacing: 9px;
-            Text { text: Bridge.guide[root.page].title; color: Theme.text; font-size: 17px; font-weight: 600; font-family: "Segoe UI Variable Display"; }
+            Text { text: Bridge.guide[root.page].title; color: Theme.text; font-size: 17px; font-weight: 600; font-family: Bridge.title-font; }
             for b in Bridge.guide[root.page].blocks: VerticalLayout {
                 if b.kind == "h": Text { text: b.text; color: Theme.text; font-size: 13.5px; font-weight: 600; height: 28px; vertical-alignment: bottom; }
                 if b.kind == "p" && b.lead == "": Text { text: b.text; color: Theme.muted; font-size: 12.5px; wrap: word-wrap; }
@@ -3326,7 +3330,7 @@ component TwoCard inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px;
         Section { text: "THE OTHER PC"; vertical-alignment: center; horizontal-stretch: 1; }
-        VerticalLayout { alignment: center; HelpDot { tip: "The connection is encrypted, and only the PC you pair gets in. Windows may ask once whether QwkTray may use the network: allow private networks."; } }
+        VerticalLayout { alignment: center; HelpDot { tip: "The connection is encrypted, and only the PC you pair gets in. " + (Bridge.linux ? "With a firewall on, allow the port shown here." : "Windows may ask once whether QwkTray may use the network: allow private networks."); } }
     }
     Card {
         VerticalLayout {
@@ -3443,7 +3447,7 @@ export component PanelWindow inherits Window {
     // the page column: up to 520px, the rest of the width goes to the side column (or stays empty)
     property <length> page-w: full ? min(520px, root.width - nav-w - (side-open ? side-w : 0px)) : 340px;
     background: Theme.bg;
-    default-font-family: "Segoe UI Variable Text";
+    default-font-family: Bridge.font;
     default-font-size: 13px;
     // the side panel: a model's details (Settings › Models) or the mini widget (Settings › Tray); in the panel, the open folder's models
     property <string> side: Bridge.mini ? ""
@@ -3619,7 +3623,7 @@ export component PanelWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     alignment: start;
-                                    Text { text: "QwkTray"; color: Theme.text; font-size: 15px; font-weight: 600; font-family: "Segoe UI Variable Display"; vertical-alignment: center; }
+                                    Text { text: "QwkTray"; color: Theme.text; font-size: 15px; font-weight: 600; font-family: Bridge.title-font; vertical-alignment: center; }
                                     pill := Rectangle {
                                         height: 20px;
                                         width: pill-row.preferred-width + 16px;
@@ -3951,7 +3955,7 @@ export component PanelWindow inherits Window {
                                 tip: "Back";
                                 clicked => { Bridge.view = "main"; Bridge.model-sel = ""; }
                             }
-                            Text { text: "Settings"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; font-family: "Segoe UI Variable Display"; horizontal-stretch: 1; }
+                            Text { text: "Settings"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; font-family: Bridge.title-font; horizontal-stretch: 1; }
                             VerticalLayout {
                                 alignment: center;
                                 Chip { text: "All settings…"; horizontal-stretch: 0; clicked => { Bridge.action("full-settings"); } }
@@ -3988,7 +3992,7 @@ export component PanelWindow inherits Window {
                         color: Theme.text;
                         font-size: 20px;
                         font-weight: 600;
-                        font-family: "Segoe UI Variable Display";
+                        font-family: Bridge.title-font;
                         height: 36px;
                         vertical-alignment: center;
                     }
@@ -4065,7 +4069,7 @@ export component PanelWindow inherits Window {
                             Section { text: "YOUR CHOICE"; }
                             Card {
                                 VerticalLayout {
-                                    SettingRow { title: "Start with Windows"; on: Bridge.opt-autostart; toggled(v) => { Bridge.toggle("autostart", v); } }
+                                    SettingRow { title: Bridge.linux ? "Start at login" : "Start with Windows"; on: Bridge.opt-autostart; toggled(v) => { Bridge.toggle("autostart", v); } }
                                     Divider { }
                                     SettingRow {
                                         title: "Let apps on this PC use the models";
@@ -4255,9 +4259,9 @@ export component PanelWindow inherits Window {
                                     body: Bridge.cputemp-plain ? "" : Bridge.cputemp-line;
                                     tip: Bridge.cputemp-plain ? Bridge.cputemp-line : "";
                                     on: Bridge.ext-cputemp || Bridge.cputemp-state == "ask" || Bridge.cputemp-state == "busy";
-                                    toggled(v) => { if Bridge.cputemp-state == "here" { Bridge.toggle("ext-cputemp", v); } else { Bridge.choose("cputemp", v ? "ask" : "no"); } }
+                                    toggled(v) => { if Bridge.cputemp-state == "here" || Bridge.cputemp-state == "builtin" { Bridge.toggle("ext-cputemp", v); } else { Bridge.choose("cputemp", v ? "ask" : "no"); } }
                                 }
-                                if Bridge.cputemp-state != "busy": HorizontalLayout {
+                                if Bridge.cputemp-state != "busy" && Bridge.cputemp-state != "builtin": HorizontalLayout {
                                     padding: 12px;
                                     padding-top: 0px;
                                     spacing: 6px;
@@ -4355,7 +4359,7 @@ export component PanelWindow inherits Window {
                                         Text { text: "Start and close it for me"; color: Theme.text; font-size: 12.5px; }
                                         Text { text: Bridge.app-start != "" ? Bridge.app-start : "Optional: pick the file you start it with"; color: Theme.muted; font-size: 11.5px; overflow: elide; }
                                     }
-                                    VerticalLayout { alignment: center; HelpDot { tip: "For SwarmUI pick launch-windows.bat in its folder. The tray runs it with no window when a picture is asked for, and closes it after it's been idle. An app you started yourself is never closed."; } }
+                                    VerticalLayout { alignment: center; HelpDot { tip: "For SwarmUI pick " + (Bridge.linux ? "launch-linux.sh" : "launch-windows.bat") + " in its folder. The tray runs it with no window when a picture is asked for, and closes it after it's been idle. An app you started yourself is never closed."; } }
                                     if Bridge.app-start != "": VerticalLayout { alignment: center; Chip { text: "None"; horizontal-stretch: 0; clicked => { Bridge.choose("svc-start-none", ""); } } }
                                     VerticalLayout { alignment: center; Chip { text: "Choose…"; horizontal-stretch: 0; clicked => { Bridge.choose("svc-start-file", ""); } } }
                                 }
@@ -4832,7 +4836,7 @@ export component PanelWindow inherits Window {
                                 spacing: 8px;
                                 Text { text: "llama.cpp"; color: Theme.text; font-weight: 500; }
                                 Text {
-                                    text: Bridge.has-llama ? "Add a GGUF file to run it with llama-server." : "llama-server.exe isn't in " + Bridge.llama-dir + ". Installs has it.";
+                                    text: Bridge.has-llama ? "Add a GGUF file to run it with llama-server." : (Bridge.linux ? "llama-server isn't in " : "llama-server.exe isn't in ") + Bridge.llama-dir + ". Installs has it.";
                                     color: Theme.muted;
                                     font-size: 11px;
                                     wrap: word-wrap;
@@ -4861,7 +4865,7 @@ export component PanelWindow inherits Window {
                                     VerticalLayout { alignment: center; HelpDot { tip: "Basalt runs large models by keeping their busiest parts on the graphics card, like Strata, from files of its own format (.basalt).\n\nDownload Basalt and set it up as its guide says, then choose its folder here. For a newer version, choose that one's folder: your models stay." + (Bridge.basalt-dir == "" ? "" : "\n\nIts folder:\n" + Bridge.basalt-dir); } }
                                 }
                                 Text {
-                                    text: Bridge.has-basalt ? (Bridge.basalt-lacks == "" ? "Add a .basalt file to run it." : Bridge.basalt-lacks) : Bridge.basalt-dir == "" ? "First choose the folder Basalt is in." : "bin\\basalt.exe isn't in " + Bridge.basalt-dir + " any more.";
+                                    text: Bridge.has-basalt ? (Bridge.basalt-lacks == "" ? "Add a .basalt file to run it." : Bridge.basalt-lacks) : Bridge.basalt-dir == "" ? "First choose the folder Basalt is in." : (Bridge.linux ? "bin/basalt isn't in " : "bin\\basalt.exe isn't in ") + Bridge.basalt-dir + " any more.";
                                     color: Bridge.basalt-dir != "" && (!Bridge.has-basalt || Bridge.basalt-lacks != "") ? Theme.amber : Theme.muted;
                                     font-size: 11px;
                                     wrap: word-wrap;
@@ -5190,7 +5194,7 @@ export component PanelWindow inherits Window {
                     padding-bottom: 14px;
                     padding-left: 6px;
                     Image { source: @image-url("../assets/logo.png"); width: 26px; height: 26px; }
-                    Text { text: "QwkTray"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; font-family: "Segoe UI Variable Display"; }
+                    Text { text: "QwkTray"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; font-family: Bridge.title-font; }
                 }
                 for t in [{key: "general", label: "General", on: true}, {key: "models", label: "Models", on: true}, {key: "get", label: "Installs", on: true}, {key: "panel", label: "Panel", on: true},
                           {key: "icon", label: "Tray", on: true}, {key: "alerts", label: "Alerts", on: true},
@@ -5239,7 +5243,7 @@ export component PanelWindow inherits Window {
             if root.side == "pick": ModelOutline { }
             if root.side == "widget": VerticalLayout {
                 spacing: 10px;
-                Text { text: "Mini widget"; color: Theme.text; font-size: 15px; font-weight: 600; font-family: "Segoe UI Variable Display"; height: 32px; vertical-alignment: center; }
+                Text { text: "Mini widget"; color: Theme.text; font-size: 15px; font-weight: 600; font-family: Bridge.title-font; height: 32px; vertical-alignment: center; }
                 if Bridge.opt-close-on-blur || !Bridge.opt-mini-widget: Text {
                     text: Bridge.opt-close-on-blur ? "Not in use: pick Stay open or Shrink under “When you click away”." : "Not in use: turn on Mini widget on the left.";
                     color: Theme.amber;
@@ -5340,7 +5344,7 @@ export component PanelWindow inherits Window {
                 HorizontalLayout {
                     height: 32px;
                     spacing: 6px;
-                    Text { text: m.label; color: Theme.text; font-size: 15px; font-weight: 600; font-family: "Segoe UI Variable Display"; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: m.label; color: Theme.text; font-size: 15px; font-weight: 600; font-family: Bridge.title-font; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
                     IconButton { icon: @image-url("icons/close.svg"); tip: "Close"; clicked => { Bridge.choose("model-sel", ""); } }
                 }
                 HorizontalLayout {
@@ -5620,7 +5624,7 @@ export component PanelWindow inherits Window {
                 if m.external: HorizontalLayout {
                     spacing: 6px;
                     Section { text: "START AND CLOSE IT FOR ME"; vertical-alignment: center; horizontal-stretch: 1; }
-                    VerticalLayout { alignment: center; HelpDot { tip: "Pick the file you start it with (for SwarmUI, launch-windows.bat). The tray runs it with no window when it's needed, and closes it when idle or when the tray quits. An app you started yourself is never closed."; } }
+                    VerticalLayout { alignment: center; HelpDot { tip: "Pick the file you start it with (for SwarmUI, " + (Bridge.linux ? "launch-linux.sh" : "launch-windows.bat") + "). The tray runs it with no window when it's needed, and closes it when idle or when the tray quits. An app you started yourself is never closed."; } }
                 }
                 if m.external: HorizontalLayout {
                     spacing: 6px;
@@ -6151,7 +6155,7 @@ export component ListWindow inherits Window {
     always-on-top: true;
     title: "QwkTray models";
     background: Theme.menu;
-    default-font-family: "Segoe UI Variable Text";
+    default-font-family: Bridge.font;
     default-font-size: 13px;
     property <length> h: min(Bridge.max-h, col.preferred-height + foot.height);
     width: 290px;

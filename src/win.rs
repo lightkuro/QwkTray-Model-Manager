@@ -12,6 +12,8 @@ use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub use std::os::windows::process::CommandExt;
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -215,6 +217,63 @@ pub fn today() -> String {
         st
     };
     format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// The local date and time, as numbers: year, month, day, hour, minute, second.
+pub fn now_parts() -> [i32; 6] {
+    let t = unsafe {
+        let mut st = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st
+    };
+    [t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond].map(i32::from)
+}
+
+pub fn home() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default())
+}
+
+/// Where programs keep this user's data.
+pub fn local_data() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+}
+
+/// Strata's folder there, with its launch settings in `launch`.
+pub fn strata_data() -> Option<std::path::PathBuf> {
+    Some(local_data()?.join("Strata"))
+}
+
+/// One of our own programs.
+pub fn program(p: &Path) -> std::process::Command {
+    std::process::Command::new(p)
+}
+
+/// How a script (.cmd) or a program is run.
+pub fn script(p: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new("cmd.exe");
+    c.args(["/d", "/c"]).arg(p);
+    c
+}
+
+/// Everywhere the panel's windows are handled, as Linux does those things in its own way.
+pub fn before_show(_hwnd: isize) {}
+
+pub fn to_front(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe { SetForegroundWindow(hwnd as _) };
+    }
+}
+
+pub fn front() -> isize {
+    unsafe { GetForegroundWindow() as isize }
+}
+
+pub fn show_quietly(hwnd: isize) {
+    unsafe { ShowWindow(hwnd as _, SW_SHOWNOACTIVATE) };
+}
+
+pub fn hide(hwnd: isize) {
+    unsafe { ShowWindow(hwnd as _, SW_HIDE) };
 }
 
 /// Only one tray at a time. Returns false if another copy already holds the mutex.

@@ -1,6 +1,6 @@
 # QwkTray
 
-A Windows tray app that runs AI models on your own PC and shares them between your apps. It loads a model when an app asks for it, and frees the memory when it's idle.
+A tray app for Windows and Linux that runs AI models on your own PC and shares them between your apps. It loads a model when an app asks for it, and frees the memory when it's idle.
 
 <p>
   <img src="docs/images/panel-dark.png" width="340" alt="The QwkTray panel, dark theme">
@@ -54,7 +54,7 @@ A small widget can stay on screen instead of the whole panel:
 
 ## What you need
 
-- Windows. It's made on Windows 11.
+- Windows (it's made on Windows 11), or [Linux](docs/linux.md) with GNOME or another desktop.
 - A graphics card. NVIDIA is what it's made for; the Installs page uses llama.cpp's Vulkan build on other cards.
 - Something to run models with: [llama.cpp](https://github.com/ggml-org/llama.cpp) for GGUF files, or [Strata](https://github.com/Niko1221/Strata) for bigger models. Settings › Installs can set these up for you. [Basalt](https://github.com/jesdga95/basalt) works too, if you have it.
 
@@ -64,9 +64,11 @@ Get `QwkSetup.exe` from the [latest release](https://github.com/lightkuro/QwkTra
 
 The programs aren't code-signed, so Windows SmartScreen may warn you.
 
+On Linux, get the `.deb`, the `.tar.gz` or the AppImage from the same page. [docs/linux.md](docs/linux.md) says how to install them and what differs.
+
 ## Build it
 
-You need a recent stable [Rust](https://rustup.rs) with the Microsoft C++ build tools.
+On Linux: [docs/linux.md](docs/linux.md#build-it). On Windows, you need a recent stable [Rust](https://rustup.rs) with the Microsoft C++ build tools.
 
 ```powershell
 cargo build --release
@@ -100,6 +102,6 @@ The **Chat** button opens [QwkChat](https://github.com/lightkuro/QwkChat-Multimo
 
 Copyright 2026 Lightkuro
 
-[GPL-3.0](LICENSE). The interface is built with [Slint](https://slint.dev). The other software in it is listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+[GPL-3.0](LICENSE). The interface is built with [Slint](https://slint.dev). The other software in it is listed in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt), and for Linux in [THIRD-PARTY-NOTICES-LINUX.txt](THIRD-PARTY-NOTICES-LINUX.txt).
 
 QwkTray is an independent project, not affiliated with or endorsed by Alibaba or the Qwen team.

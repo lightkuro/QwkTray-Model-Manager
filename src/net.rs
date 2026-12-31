@@ -7,15 +7,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::GetLastError;
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinHttp::*;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
+#[cfg(windows)]
 use crate::win::wide;
 
+#[cfg(windows)]
 /// SHA-256 as the bytes come in.
 pub struct Sha256(BCRYPT_HASH_HANDLE);
 
+#[cfg(windows)]
 impl Sha256 {
     pub fn new() -> Self {
         let mut h: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
@@ -39,20 +45,32 @@ impl Sha256 {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Sha256 {
     fn drop(&mut self) {
         unsafe { BCryptDestroyHash(self.0) };
     }
 }
 
+#[cfg(windows)]
 struct Handle(*mut core::ffi::c_void);
 
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { WinHttpCloseHandle(self.0) };
         }
     }
+}
+
+#[cfg(unix)]
+pub use crate::linux::net::{Answer, Sha256};
+
+/// GET `url`, from byte `from` on.
+#[cfg(unix)]
+pub fn get(url: &str, from: u64) -> Result<Answer, String> {
+    crate::linux::net::get(url, from, |u| split(u).is_some())
 }
 
 /// (secure, host, port, path) of an address. Plain http only for this PC itself (the tests' server).
@@ -69,6 +87,7 @@ fn split(url: &str) -> Option<(bool, String, u16, String)> {
     (!host.is_empty() && !host.contains('@')).then(|| (secure, host.to_string(), port, format!("/{path}")))
 }
 
+#[cfg(windows)]
 /// An answer being read. The handles close in this order: request, connection, session.
 pub struct Answer {
     pub status: u16,
@@ -79,6 +98,7 @@ pub struct Answer {
     _session: Handle,
 }
 
+#[cfg(windows)]
 fn net_error() -> String {
     match unsafe { GetLastError() } {
         12002 => "the server took too long to answer".into(),
@@ -90,6 +110,7 @@ fn net_error() -> String {
     }
 }
 
+#[cfg(windows)]
 /// GET `url`, from byte `from` on.
 pub fn get(url: &str, from: u64) -> Result<Answer, String> {
     let (secure, host, port, path) = split(url).ok_or("that isn't an https address")?;
@@ -133,6 +154,7 @@ pub fn get(url: &str, from: u64) -> Result<Answer, String> {
 
 impl Answer {
     /// The next bytes; 0 at the end.
+    #[cfg(windows)]
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         let mut n = 0u32;
         let ok = unsafe { WinHttpReadData(self.request.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut n) };
@@ -231,6 +253,9 @@ fn fetch_with(f: &Remote, dest: &Path, base: u64, ctl: &Ctl, waits: &[u64]) -> R
     }
     let path = part(dest);
     let disk = |e: std::io::Error| match e.raw_os_error() {
+        #[cfg(unix)]
+        Some(libc::ENOSPC | libc::EDQUOT) => "the disk is full".to_string(),
+        #[cfg(windows)]
         Some(112) | Some(39) => "the disk is full".to_string(),
         _ => format!("couldn't write {}: {e}", path.display()),
     };
@@ -325,10 +350,15 @@ fn fetch_with(f: &Remote, dest: &Path, base: u64, ctl: &Ctl, waits: &[u64]) -> R
 /// Free space on the disk `dir` is (or will be) on.
 pub fn disk_free(dir: &Path) -> Option<u64> {
     let there = dir.ancestors().find(|d| d.is_dir())?;
+    #[cfg(unix)]
+    return crate::linux::net::disk_free(there);
+    #[cfg(windows)]
     let mut free = 0u64;
+    #[cfg(windows)]
     let ok = unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide(&there.display().to_string()).as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
     };
+    #[cfg(windows)]
     (ok != 0).then_some(free)
 }
 
@@ -354,7 +384,8 @@ pub mod tests {
                     if line.is_empty() {
                         break;
                     }
-                    if let Some(r) = line.strip_prefix("Range: ") {
+                    // (header names are in any case)
+                    if let Some(r) = line.get(..7).filter(|h| h.eq_ignore_ascii_case("range: ")).map(|_| &line[7..]) {
                         range = r.to_string();
                     }
                 }

@@ -73,7 +73,7 @@ pub struct Row {
 }
 
 pub fn dir(settings: &Path) -> PathBuf {
-    settings.with_file_name("addons")
+    crate::config::beside(settings, "addons")
 }
 
 /// Every folder with an `addon.json`, by name. Broken ones are listed with what's wrong.
@@ -344,12 +344,14 @@ fn open(n: u64, a: Addon, hash: String, home: PathBuf, port: u16) {
 }
 
 fn spawn(a: &Addon, home: &Path, data: &Path) -> std::io::Result<(Child, Option<Job>)> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
     let local = a.dir.join(&a.run[0]);
     let mut c = Command::new(if local.is_file() { local } else { PathBuf::from(&a.run[0]) });
     c.args(&a.run[1..]).current_dir(&a.dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     c.env("QWKTRAY_DIR", home).env("QWKTRAY_ADDON_DATA", data).creation_flags(NO_WINDOW);
+    #[cfg(unix)]
+    crate::linux::proc::dies_with_us(&mut c);
     let child = c.spawn()?;
     let job = Job::of(&child);
     Ok((child, job))
@@ -367,12 +369,33 @@ fn page(p: &Value) -> Option<Value> {
     Some(json!({ "id": text("id")?, "name": text("name")?, "running": p["running"] == true, "local": link("local")?, "url": link("url") }))
 }
 
+/// Ends with everything in it when it's let go.
+#[cfg(unix)]
+struct Job(crate::linux::proc::Group);
+
+#[cfg(unix)]
+impl Job {
+    fn of(child: &Child) -> Option<Job> {
+        crate::linux::proc::Group::of(child).map(Job)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+#[cfg(windows)]
 /// Ends with everything in it when it's let go, also when the tray itself ends any other way.
 struct Job(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 // SAFETY: a job handle may be used and closed from any thread.
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
 impl Job {
     fn of(child: &Child) -> Option<Job> {
         use std::os::windows::io::AsRawHandle;
@@ -391,6 +414,7 @@ impl Job {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Job {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
@@ -497,7 +521,14 @@ mod tests {
         let root = tmp("run");
         let d = root.join("addons").join("ps");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("addon.json"), r#"{"name":"Ps","run":["powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","a.ps1"]}"#).unwrap();
+        std::fs::write(d.join("addon.json"), if cfg!(windows) { r#"{"name":"Ps","run":["powershell","-NoProfile","-ExecutionPolicy","Bypass","-File","a.ps1"]}"# } else { r#"{"name":"Ps","run":["sh","a.sh"]}"# }).unwrap();
+        std::fs::write(d.join("a.sh"), r#"
+echo '{"rows":[{"key":"k","title":"T","link":"http://127.0.0.1:1"},{"title":"no key"}],"pages":[{"id":"p","name":"P","local":"http://127.0.0.1:1"}]}'
+while read -r l; do
+  printf '%s\n' "$l" >> "$QWKTRAY_ADDON_DATA/log.txt"
+  case "$l" in *toggle*) echo '{"rows":[{"key":"k","title":"T2","on":true}]}' ;; esac
+done
+"#).unwrap();
         std::fs::write(d.join("a.ps1"), r#"
 $log = Join-Path $env:QWKTRAY_ADDON_DATA 'log.txt'
 [Console]::Out.WriteLine('{"rows":[{"key":"k","title":"T","link":"http://127.0.0.1:1"},{"title":"no key"}],"pages":[{"id":"p","name":"P","local":"http://127.0.0.1:1"}]}')

@@ -313,12 +313,23 @@ pub const BUILD: &str = "b13435";
 impl Flavour {
     pub fn for_card(name: &str, driver: &str) -> Flavour {
         let n = name.to_ascii_uppercase();
+        // llama.cpp's CUDA build for Linux comes without NVIDIA's libraries: it's only of use where CUDA is installed
+        #[cfg(unix)]
+        if !crate::linux::dl::there("libcublas.so.13") {
+            return Flavour::Vulkan;
+        }
         let new_enough = n.contains("RTX") || n.contains("GTX 16");
         if n.contains("NVIDIA") && new_enough && nvidia_version(driver).is_some_and(|v| v >= 580.0) { Flavour::Cuda } else { Flavour::Vulkan }
     }
 
     fn files(self) -> Vec<Remote> {
         let f = |name: &str, size: u64, sha: &str| Remote { url: format!("https://github.com/ggml-org/llama.cpp/releases/download/{BUILD}/{name}"), name: name.into(), size, sha256: sha.into() };
+        #[cfg(unix)]
+        return match self {
+            Flavour::Cuda => vec![f("llama-b13435-bin-ubuntu-cuda-13.5-x64.tar.gz", 228009079, "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc")],
+            Flavour::Vulkan => vec![f("llama-b13435-bin-ubuntu-vulkan-x64.tar.gz", 29285949, "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4")],
+        };
+        #[cfg(windows)]
         match self {
             Flavour::Cuda => vec![
                 f("llama-b13435-bin-win-cuda-13.5-x64.zip", 230106910, "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde"),
@@ -339,6 +350,15 @@ impl Flavour {
 
 /// Windows writes NVIDIA's 621.47 as 32.0.16.2147.
 fn nvidia_version(driver: &str) -> Option<f64> {
+    // "580.95.05" on Linux
+    #[cfg(unix)]
+    return driver.split('.').take(2).collect::<Vec<_>>().join(".").parse().ok();
+    #[cfg(windows)]
+    nvidia_version_on_windows(driver)
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn nvidia_version_on_windows(driver: &str) -> Option<f64> {
     let digits: String = driver.chars().filter(char::is_ascii_digit).collect();
     let last = digits.get(digits.len().checked_sub(5)?..)?;
     last.parse::<f64>().ok().map(|v| v / 100.0)
@@ -346,11 +366,17 @@ fn nvidia_version(driver: &str) -> Option<f64> {
 
 /// Where the app puts llama.cpp.
 pub fn engines_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"QwkTray\llama.cpp")
+    #[cfg(unix)]
+    return crate::linux::dirs::data().join("llama.cpp");
+    #[cfg(windows)]
+    crate::win::local_data().unwrap_or_default().join(r"QwkTray\llama.cpp")
 }
 
 /// llama.cpp needs Microsoft's Visual C++ runtime. Most PCs have it from some other program.
 pub fn has_runtime() -> bool {
+    if cfg!(unix) {
+        return true; // it comes with what it needs
+    }
     let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
     ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].iter().all(|f| sys.join(f).is_file())
 }
@@ -385,7 +411,7 @@ fn install(root: &Path, name: &str, files: &[Remote], base: u64, ctl: &Ctl, chec
         ctl.say("Trying llama.cpp");
         check(&fresh)
     } else {
-        Err("llama-server.exe wasn't in the download".into())
+        Err("llama-server wasn't in the download".into())
     };
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&fresh);
@@ -404,11 +430,18 @@ fn install(root: &Path, name: &str, files: &[Remote], base: u64, ctl: &Ctl, chec
 /// Unpack with Windows' own tar. Both paths are given relative to the zip's folder: tar garbles letters outside
 /// the system's code page, and a user name can have those.
 fn unzip(zips: &Path, zip: &str, to: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
+    // (.tar.gz on Linux, with a folder around it all)
+    #[cfg(unix)]
+    let (tar, strip) = (PathBuf::from("tar"), &["--strip-components=1"][..]);
+    #[cfg(windows)]
+    let strip: &[&str] = &[];
+    #[cfg(windows)]
     let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join(r"System32\tar.exe");
     let to = format!("../{}", to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     let out = Command::new(tar)
         .args(["-xf", zip, "-C", &to])
+        .args(strip)
         .current_dir(zips)
         .stdin(Stdio::null())
         .creation_flags(NO_WINDOW)
@@ -422,7 +455,7 @@ pub const NO_CUDA: &str = "CUDA doesn't see the graphics card";
 
 /// Does this llama.cpp run here, and see the card?
 pub fn works(dir: &Path, flavour: Flavour) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
     let out = Command::new(crate::llama::server_exe(dir))
         .arg("--list-devices")
         .current_dir(dir)
@@ -534,9 +567,14 @@ fn of_gb(line: &str) -> Option<(f64, f64)> {
     Some((done, total))
 }
 
+#[cfg(unix)]
+use crate::linux::proc::Group as Job;
+
+#[cfg(windows)]
 /// A Windows job: everything a program starts, to stop together and to count what it writes.
 struct Job(windows_sys::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 impl Job {
     fn of(child: &std::process::Child) -> Option<Job> {
         use std::os::windows::io::AsRawHandle;
@@ -565,6 +603,7 @@ impl Job {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Job {
     fn drop(&mut self) {
         // letting go doesn't end anything: the model server Strata started goes on
@@ -574,7 +613,7 @@ impl Drop for Job {
 
 /// Run a program with no window, its output in `log`, until it ends; `line` gets its newest line now and then.
 fn watch(mut cmd: Command, log: &Path, ctl: &Ctl, mut line: impl FnMut(&str, u64)) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
     let file = std::fs::File::create(log).map_err(|e| format!("couldn't write {}: {e}", log.display()))?;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -614,14 +653,21 @@ fn watch(mut cmd: Command, log: &Path, ctl: &Ctl, mut line: impl FnMut(&str, u64
 /// Strata's own installer, the way its makers give it: it checks what it downloads, and needs no administrator.
 fn install_strata(log_dir: &Path, ctl: &Ctl) -> Result<PathBuf, String> {
     ctl.say("Installing Strata (about 64 MB)");
-    let a = net::get(&format!("{STRATA_FEED}/install.ps1"), 0).map_err(|e| format!("Couldn't get Strata: {e}"))?;
+    let name = if cfg!(windows) { "install.ps1" } else { "install.sh" };
+    let a = net::get(&format!("{STRATA_FEED}/{name}"), 0).map_err(|e| format!("Couldn't get Strata: {e}"))?;
     if a.status != 200 {
         return Err(format!("Couldn't get Strata: its page answered {}", a.status));
     }
-    let script = log_dir.join("strata-install.ps1");
+    let script = log_dir.join(format!("strata-{name}"));
     std::fs::write(&script, a.text()?).map_err(|e| format!("couldn't write {}: {e}", script.display()))?;
+    #[cfg(unix)]
+    let mut cmd = Command::new("sh");
+    #[cfg(unix)]
+    cmd.arg(&script);
+    #[cfg(windows)]
     let mut cmd = Command::new("powershell.exe");
     // the policy is lifted for this one run only; the user's PATH stays as it is
+    #[cfg(windows)]
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).env("STRATA_NO_PATH", "1").env_remove("PSModulePath");
     let r = watch(cmd, &log_dir.join("strata-install.log"), ctl, |_, _| {});
     let _ = std::fs::remove_file(&script);
@@ -636,8 +682,8 @@ pub fn get_big(b: &Big, port: u16, log_dir: &Path, ctl: &Ctl) -> Result<(), Stri
         None => install_strata(log_dir, ctl)?,
     };
     ctl.say("Strata is getting ready");
-    let mut cmd = Command::new("cmd.exe");
-    cmd.args(["/d", "/c"]).arg(&strata).args(big_args(b, port));
+    let mut cmd = crate::win::script(&strata);
+    cmd.args(big_args(b, port));
     let mut meter = Meter::default();
     watch(cmd, &log_dir.join("strata-get.log"), ctl, |line, written| {
         let (done, note) = meter.read(line, written, b.bytes());
@@ -818,7 +864,16 @@ mod tests {
 
     #[test]
     fn picks_the_llama_build_for_the_card() {
-        assert_eq!(nvidia_version("32.0.16.2147"), Some(621.47));
+        assert_eq!(nvidia_version_on_windows("32.0.16.2147"), Some(621.47));
+        #[cfg(unix)]
+        {
+            assert_eq!((nvidia_version("580.95.05"), nvidia_version("610.47"), nvidia_version("")), (Some(580.95), Some(610.47), None));
+            // CUDA only where its libraries are
+            let cuda = if crate::linux::dl::there("libcublas.so.13") { Flavour::Cuda } else { Flavour::Vulkan };
+            assert_eq!(Flavour::for_card("NVIDIA GeForce RTX 3060", "580.95.05"), cuda);
+            assert_eq!(Flavour::for_card("NVIDIA GeForce RTX 3060", "570.10"), Flavour::Vulkan);
+        }
+        #[cfg(windows)]
         assert_eq!(Flavour::for_card("NVIDIA GeForce RTX 3060", "32.0.16.2147"), Flavour::Cuda);
         assert_eq!(Flavour::for_card("NVIDIA GeForce RTX 3060", "31.0.15.3179"), Flavour::Vulkan); // 531.79
         assert_eq!(Flavour::for_card("NVIDIA GeForce GTX 1080", "32.0.16.2147"), Flavour::Vulkan);
@@ -828,14 +883,18 @@ mod tests {
 
     #[test]
     fn unpacks_and_only_keeps_what_works() {
-        use std::os::windows::process::CommandExt;
+        let exe = crate::llama::server_exe("".as_ref());
         // a user name with letters outside the code page
         let root = std::env::temp_dir().join(format!("qt-eng-Zoë-林-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let src = root.join("src");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("llama-server.exe"), "x").unwrap();
-        let tar = Command::new(r"C:\Windows\System32\tar.exe").args(["-a", "-cf", "../e.zip", "llama-server.exe"]).current_dir(&src).creation_flags(NO_WINDOW).status().unwrap();
+        // (Linux' archives have a folder around everything)
+        let inside = if cfg!(windows) { exe.clone() } else { std::path::Path::new("llama-b1").join(&exe) };
+        std::fs::create_dir_all(src.join(&inside).parent().unwrap()).unwrap();
+        std::fs::write(src.join(&inside), "x").unwrap();
+        let (tar, how) = if cfg!(windows) { (r"C:\Windows\System32\tar.exe", "-cf") } else { ("tar", "-czf") };
+        let tar = Command::new(tar).args(if cfg!(windows) { &["-a"][..] } else { &[] }).args([how, "../e.zip"]).arg(&inside).current_dir(&src).status().unwrap();
         assert!(tar.success());
         let data = std::fs::read(root.join("e.zip")).unwrap();
         let mut h = net::Sha256::new();
@@ -846,7 +905,7 @@ mod tests {
         assert!(install(&root, "one", &f, 0, &ctl, |_| Err("no".into())).is_err());
         assert!(!root.join("one").exists() && !root.join("one.new").exists());
         let dir = install(&root, "one", &f, 0, &ctl, |_| Ok(())).unwrap();
-        assert!(dir.join("llama-server.exe").is_file() && !root.join("downloads").exists());
+        assert!(dir.join(&exe).is_file() && !root.join("downloads").exists());
         assert_eq!(asked.lock().unwrap().len(), 1, "the zip from the failed try was used again");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -870,8 +929,12 @@ mod tests {
     fn a_stopped_program_ends_with_what_it_started() {
         let log = std::env::temp_dir().join(format!("qt-watch-{}.log", std::process::id()));
         let ctl = Ctl::default();
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/d", "/c", "echo hello& ping -n 30 127.0.0.1 >nul"]);
+        let shell = |windows: &str, linux: &str| {
+            let mut c = Command::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
+            if cfg!(windows) { c.args(["/d", "/c", windows]) } else { c.args(["-c", linux]) };
+            c
+        };
+        let cmd = shell("echo hello& ping -n 30 127.0.0.1 >nul", "echo hello; sleep 30");
         let t = Instant::now();
         let mut seen = String::new();
         let r = watch(cmd, &log, &ctl, |l, _| {
@@ -882,8 +945,7 @@ mod tests {
         });
         assert_eq!((r.unwrap_err().as_str(), seen.as_str()), (STOPPED, "hello"));
         assert!(t.elapsed() < Duration::from_secs(10));
-        let mut bad = Command::new("cmd.exe");
-        bad.args(["/d", "/c", "echo [X] No room& echo bye& exit 3"]);
+        let bad = shell("echo [X] No room& echo bye& exit 3", "echo '[X] No room'; echo bye; exit 3");
         assert_eq!(watch(bad, &log, &Ctl::default(), |_, _| {}).unwrap_err(), "No room");
         let _ = std::fs::remove_file(&log);
     }

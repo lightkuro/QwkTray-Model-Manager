@@ -4,18 +4,25 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+#[cfg(windows)]
 use windows_sys::Win32::System::Registry::*;
 
 use crate::engine::{Engine, Own};
+#[cfg(windows)]
 use crate::win::wide;
 
 /// No model chosen yet: the first one found is used.
 pub const PRESET: &str = "";
+#[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+#[cfg(windows)]
 const RUN_VALUE: &str = "QwkTray";
 /// its name before it was renamed
+#[cfg(windows)]
 const OLD_RUN_VALUE: &str = "Qwen Tray";
 
 impl Settings {
@@ -123,13 +130,12 @@ impl Paths {
     pub fn discover() -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("QwkTray.exe"));
         let app_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        let log_dir = app_dir.join("logs");
+        let (settings, log_dir, chat) = own_places(&app_dir);
         let _ = std::fs::create_dir_all(&log_dir);
-        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
         // not looked for here: see `look`
-        let strata = local.join(r"Strata\terminal\current\bin\strata.cmd");
+        let strata = crate::win::strata_data().unwrap_or_default().join("terminal").join("current").join("bin").join(if cfg!(windows) { "strata.cmd" } else { "strata" });
         let mut p = Self {
-            settings: app_dir.join("tray-settings.json"),
+            settings,
             opencode: PathBuf::new(),
             exe,
             launch_cfg: PathBuf::new(),
@@ -137,8 +143,7 @@ impl Paths {
             strata,
             port: 8080,
             preset: String::new(),
-            // QwkChat, or by its name before it was renamed
-            chat: Some(app_dir.join("QwkChat.exe")).filter(|p| p.is_file()).unwrap_or_else(|| app_dir.join("QwenChat.exe")),
+            chat,
             own: None,
         };
         p.use_preset(PRESET);
@@ -175,8 +180,7 @@ impl Paths {
     /// Point at one of Strata's launch presets: its config file and port.
     pub fn use_preset(&mut self, name: &str) {
         self.own = None;
-        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
-        self.launch_cfg = local.join(format!(r"Strata\launch\{name}.json"));
+        self.launch_cfg = crate::win::strata_data().unwrap_or_default().join("launch").join(format!("{name}.json"));
         self.port = std::fs::read_to_string(&self.launch_cfg)
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -185,6 +189,32 @@ impl Paths {
             .unwrap_or(8080);
         self.preset = name.to_string();
     }
+}
+
+/// The settings file, the folder for logs, and QwkChat: beside the tray on Windows.
+#[cfg(windows)]
+fn own_places(app_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    // QwkChat, or by its name before it was renamed
+    let chat = Some(app_dir.join("QwkChat.exe")).filter(|p| p.is_file()).unwrap_or_else(|| app_dir.join("QwenChat.exe"));
+    (app_dir.join("tray-settings.json"), app_dir.join("logs"), chat)
+}
+
+/// The settings file, the folder for logs (both in the user's own folders on Linux), and QwkChat.
+#[cfg(unix)]
+fn own_places(app_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use crate::linux::dirs;
+    let _ = std::fs::create_dir_all(dirs::config());
+    let chat = ["qwkchat", "QwkChat"].map(|n| app_dir.join(n)).into_iter().find(|p| p.is_file()).or_else(|| find_on_path(&["qwkchat"]));
+    (dirs::config().join("tray-settings.json"), dirs::state().join("logs"), chat.unwrap_or_else(|| app_dir.join("qwkchat")))
+}
+
+/// Model packs and add-ons are in this folder: the settings' on Windows, the one for programs' data on Linux.
+pub fn beside(settings: &Path, name: &str) -> PathBuf {
+    #[cfg(unix)]
+    if settings.parent() == Some(crate::linux::dirs::config().as_path()) {
+        return crate::linux::dirs::data().join(name);
+    }
+    settings.with_file_name(name)
 }
 
 pub const LLAMA_PREFIX: &str = "llama:";
@@ -355,7 +385,40 @@ impl Service {
     }
 }
 
+/// The voice and image servers the tray knows from the start, on Linux: in ~/AI, and ComfyUI in the home folder. Each shows
+/// up once its files exist.
+#[cfg(unix)]
+pub fn default_services() -> Vec<Service> {
+    let (home, comfy) = (crate::win::home(), crate::win::home().join("ComfyUI"));
+    let ai = home.join("AI");
+    let python = ["venv", ".venv"].map(|v| comfy.join(v).join("bin").join("python"));
+    vec![
+        Service {
+            id: "breeze".into(), kind: "voice".into(), backend: "breeze".into(),
+            label: "Breeze".into(), description: "Fast English and Mandarin speech (Breeze-TTS-2.cpp)".into(),
+            exe: ai.join("breeze-tts/breeze-server"),
+            model: ai.join("breeze-tts/breeze-tts-2-q8_0.gguf"),
+            port: 8092, vram_gb: 4.5, ram_gb: 1.5, ..Default::default()
+        },
+        Service {
+            id: "drama-3".into(), kind: "voice".into(), backend: "audiocpp".into(),
+            label: "Drama 3".into(), description: "Expressive multi-speaker speech (Fish Audio Drama 3, audio.cpp)".into(),
+            exe: ai.join("audio.cpp/audiocpp_server"),
+            model: ai.join("drama-3/drama-3-backbone-4bit-experts-Q4_K_S.gguf"),
+            port: 8094, vram_gb: 9.0, ram_gb: 13.0, large: true, cpu_expert_layers: 32, ..Default::default()
+        },
+        Service {
+            id: "comfyui".into(), kind: "image".into(), backend: "comfy".into(),
+            label: "ComfyUI".into(), description: "Images from ComfyUI workflows (~/ComfyUI)".into(),
+            exe: python.iter().find(|p| p.is_file()).unwrap_or(&python[0]).clone(),
+            model: comfy,
+            port: 8188, vram_gb: 8.0, ram_gb: 6.0, large: true, ..Default::default()
+        },
+    ]
+}
+
 /// The voice and image servers the tray knows from the start (C:\AI and Comfy Desktop's install); each shows up once its files exist.
+#[cfg(windows)]
 pub fn default_services() -> Vec<Service> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
     let comfy = local.join(r"Comfy-Desktop\ComfyUI-Installs\ComfyUI");
@@ -396,10 +459,8 @@ pub struct Preset {
 }
 
 pub fn list_presets(strata: &Path) -> Vec<Preset> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c"])
-        .arg(strata)
+    use crate::win::CommandExt;
+    let out = crate::win::script(strata)
         .args(["launch", "--list-presets", "--output", "json"])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output();
@@ -675,7 +736,7 @@ pub struct Settings {
 
 /// Where made speech and pictures go. Installs that already have the older "QuickLoader" folder keep using it.
 fn default_output_dir() -> PathBuf {
-    let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
+    let home = crate::win::home();
     let old = home.join("QuickLoader");
     if old.is_dir() { old } else { home.join("QwkTray") }
 }
@@ -734,10 +795,10 @@ impl Default for Settings {
             llama_models: vec![],
             model_folders: vec![],
             folder_skip: vec![],
-            llama_dir: PathBuf::from(r"C:\llama.cpp"),
+            llama_dir: if cfg!(windows) { PathBuf::from(r"C:\llama.cpp") } else { crate::win::home().join("llama.cpp") },
             basalt_models: vec![],
             basalt_dir: PathBuf::new(),
-            models_dir: PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(r"QwkTray\Models"),
+            models_dir: crate::win::home().join("QwkTray").join("Models"),
             get_unfinished: vec![],
             model_names: BTreeMap::new(),
             hidden_models: vec![],
@@ -783,7 +844,7 @@ impl Default for Settings {
             idle_min: BTreeMap::new(),
             large: BTreeMap::new(),
             comfy_workflow: "default".into(),
-            comfy_workflows: PathBuf::from(r"C:\AI\comfy-workflows"),
+            comfy_workflows: if cfg!(windows) { PathBuf::from(r"C:\AI\comfy-workflows") } else { crate::win::home().join("AI").join("comfy-workflows") },
             mcp_images: "image".into(),
             mcp_enabled: false,
             mcp_models: vec!["breeze".into(), "drama-3".into(), "comfyui".into()],
@@ -802,7 +863,11 @@ impl Settings {
     /// Should the gateway answer on Ollama's port? Not by itself where Ollama is installed: the port is its own there.
     pub fn as_ollama(&self) -> bool {
         self.ollama.unwrap_or_else(|| {
+            #[cfg(unix)]
+            return find_on_path(&["ollama"]).is_none();
+            #[cfg(windows)]
             let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+            #[cfg(windows)]
             !crate::files::is_file(&local.join(r"Programs\Ollama\ollama.exe"))
         })
     }
@@ -941,7 +1006,7 @@ impl Settings {
         } else if s.look_for.is_none() {
             s.setup_done = true; // set up before that page existed
         }
-        s.packs_dir = path.parent().map(|d| d.join("extensions")).unwrap_or_else(|| PathBuf::from("extensions"));
+        s.packs_dir = beside(path, "extensions");
         // the modules: a setup from before they existed keeps everything it used; a fresh one starts with the core
         // and the gateway (only programs on this PC reach it, and apps need it)
         if s.extensions.is_none() {
@@ -1049,6 +1114,7 @@ impl Settings {
 
 // ---- start with Windows: HKCU\...\Run, which Task Manager's Startup apps lists and toggles ------
 
+#[cfg(windows)]
 fn open_key(path: &str, write: bool) -> Option<HKEY> {
     let mut key: HKEY = std::ptr::null_mut();
     let access = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
@@ -1063,6 +1129,7 @@ fn open_key(path: &str, write: bool) -> Option<HKEY> {
     (rc == ERROR_SUCCESS).then_some(key)
 }
 
+#[cfg(windows)]
 fn read_value(path: &str, name: &str) -> Option<Vec<u8>> {
     let key = open_key(path, false)?;
     let mut len: u32 = 0;
@@ -1081,6 +1148,7 @@ fn read_value(path: &str, name: &str) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(windows)]
 fn delete_value(path: &str, name: &str) {
     if let Some(key) = open_key(path, true) {
         unsafe {
@@ -1090,6 +1158,7 @@ fn delete_value(path: &str, name: &str) {
     }
 }
 
+#[cfg(windows)]
 fn write_value(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) {
     if let Some(key) = open_key(path, true) {
         unsafe {
@@ -1099,6 +1168,7 @@ fn write_value(path: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) {
     }
 }
 
+#[cfg(windows)]
 /// On when the Run entry exists and Task Manager hasn't marked it disabled (odd first byte in StartupApproved).
 pub fn autostart_enabled() -> bool {
     if read_value(RUN_KEY, RUN_VALUE).is_none() {
@@ -1110,6 +1180,7 @@ pub fn autostart_enabled() -> bool {
     }
 }
 
+#[cfg(windows)]
 /// Same effect as Task Manager's Enable/Disable: the entry stays listed there either way.
 pub fn set_autostart(exe: &Path, on: bool) {
     let cmd = format!("\"{}\" --autostart", exe.display());
@@ -1124,6 +1195,7 @@ pub fn set_autostart(exe: &Path, on: bool) {
     write_value(APPROVED_KEY, RUN_VALUE, REG_BINARY, &approved);
 }
 
+#[cfg(windows)]
 /// Keep the Run entry pointing at this exe if it was moved (without changing on/off).
 pub fn refresh_autostart_path(exe: &Path) {
     // the entry from before the app was renamed: same choice, new name
@@ -1143,6 +1215,68 @@ pub fn refresh_autostart_path(exe: &Path) {
             let on = autostart_enabled();
             set_autostart(exe, on);
         }
+    }
+}
+
+// ---- start at sign-in on Linux: a file in ~/.config/autostart, which every desktop reads ------------
+
+#[cfg(unix)]
+fn autostart_file() -> PathBuf {
+    crate::linux::dirs::config_home().join("autostart").join("qwktray.desktop")
+}
+
+/// On when the file is there and no desktop's own settings have turned it off in it.
+#[cfg(unix)]
+pub fn autostart_enabled() -> bool {
+    std::fs::read_to_string(autostart_file()).is_ok_and(|t| !t.lines().any(|l| matches!(l.trim(), "Hidden=true" | "X-GNOME-Autostart-enabled=false")))
+}
+
+#[cfg(unix)]
+pub fn set_autostart(exe: &Path, on: bool) {
+    let file = autostart_file();
+    if !on {
+        let _ = std::fs::remove_file(file);
+        return;
+    }
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=QwkTray\nComment=Runs your local AI models\nExec={} --autostart\nIcon=qwktray\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exec_quoted(&launcher(exe))
+    );
+    let _ = file.parent().map(std::fs::create_dir_all);
+    if let Err(e) = std::fs::write(&file, text) {
+        crate::log(&format!("couldn't write {}: {e}", file.display()));
+    }
+}
+
+/// What starts this copy the next time: an AppImage's own file, as what's inside it is only there while it runs.
+#[cfg(unix)]
+pub fn launcher(exe: &Path) -> PathBuf {
+    std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()).unwrap_or_else(|| exe.to_path_buf())
+}
+
+/// A path as a desktop file's Exec line has it: in quotes, with what's special there marked.
+#[cfg(unix)]
+fn exec_quoted(p: &Path) -> String {
+    let mut out = String::from("\"");
+    for c in p.display().to_string().chars() {
+        match c {
+            '"' | '`' | '$' => out += &format!("\\\\{c}"),
+            '\\' => out += "\\\\\\\\",
+            '%' => out += "%%",
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+/// Keep the file pointing at this program if it was moved (without changing on/off).
+#[cfg(unix)]
+pub fn refresh_autostart_path(exe: &Path) {
+    let Ok(text) = std::fs::read_to_string(autostart_file()) else { return };
+    let named = text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.split('"').next()).unwrap_or("").to_string();
+    // only when the program it starts is gone: another copy that's still there keeps its entry
+    if autostart_enabled() && !Path::new(&named).is_file() {
+        set_autostart(exe, true);
     }
 }
 

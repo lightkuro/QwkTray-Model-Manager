@@ -17,7 +17,7 @@ http://127.0.0.1:8090/v1
 - **Keep offline:** in the More menu. Nothing can start until you turn it off.
 - **Last speed:** while a model isn't loaded, Speed shows how fast its last answer was, or its benchmark if it hasn't answered yet.
 - **No data, show something else:** in Settings › Panel, click a reading and pick what takes its place while it has nothing to show. For example, CPU temp instead of Expert cache, for models that don't have one.
-- **CPU temp:** Windows can't read it by itself. In Settings › Extensions, press Get beside CPU temperature: it adds PawnIO, a small signed driver, and Windows asks for administrator approval once. Without it, the temperature shows while MSI Afterburner (with CPU temperature ticked under Monitoring), HWiNFO (with Shared Memory Support on) or Core Temp runs.
+- **CPU temp:** Windows can't read it by itself. In Settings › Extensions, press Get beside CPU temperature: it adds PawnIO, a small signed driver, and Windows asks for administrator approval once. Without it, the temperature shows while MSI Afterburner (with CPU temperature ticked under Monitoring), HWiNFO (with Shared Memory Support on) or Core Temp runs. On Linux, just turn it on there.
 - **Show the models' part:** in Settings › Panel. The VRAM, RAM, GPU shared and CPU load bars get two colors: blue for the models, grey for everything else.
 
 ## If something is slow
@@ -108,7 +108,7 @@ Experimental. Two PCs that both run QwkTray can work together. Each request runs
 
 1. On both PCs, open Settings › Multi-device and pick **Default (Server/Client)** to share the work. For a PC that should only use the other one, pick **Client Only**.
 2. On one, press **Show a code**. On the other, type that address and code, and press Pair.
-3. Windows may ask whether QwkTray may use the network. Allow private networks.
+3. Windows may ask whether QwkTray may use the network. Allow private networks. On Linux, open the port if you use a firewall.
 
 - **Off:** everything runs on this PC, as if there were no other. The pairing is kept for later.
 - **Pause:** on the panel, or in the tray icon's menu, except on Client Only. The other PC's answer stops at once, and a model that was only loaded for it is unloaded, so the whole card is yours. It stays paused until you press Resume.

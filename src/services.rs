@@ -197,7 +197,7 @@ pub fn voices(s: &Service) -> Vec<(String, String)> {
 
 /// Start the server (returns once it answers, or after `wait`).
 pub fn start(s: &Service, log_dir: &Path, wait: Duration) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
     if state(s).up {
         return Ok(());
     }
@@ -246,7 +246,7 @@ fn program(s: &Service) -> PathBuf {
         return s.exe.clone();
     }
     match s.start_file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()) {
-        Some(e) if e == "bat" || e == "cmd" => PathBuf::from("cmd.exe"),
+        Some(e) if cfg!(windows) && (e == "bat" || e == "cmd") => PathBuf::from("cmd.exe"),
         _ => s.start_file.clone(),
     }
 }
@@ -273,8 +273,10 @@ static JOBS: std::sync::Mutex<Option<std::collections::HashMap<String, isize>>> 
 /// Run the user's own start file for an app, with no window, and wait until it can be used. Its first start may build
 /// or update the app, so it gets a while.
 fn start_app(s: &Service, log_dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
     use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
+    #[cfg(windows)]
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
     let args = if s.args.is_empty() { crate::image_apps::start_args(&s.backend) } else { s.args.clone() };
     let log_path = log_dir.join(format!("service-{}.log", s.id));
@@ -289,6 +291,10 @@ fn start_app(s: &Service, log_dir: &Path) -> Result<(), String> {
         .creation_flags(NO_WINDOW)
         .spawn()
         .map_err(|e| format!("couldn't run {}: {e}", s.start_file.display()))?;
+    // (on Linux: the process everything else it starts is under)
+    #[cfg(unix)]
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(s.id.clone(), child.id() as isize);
+    #[cfg(windows)]
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if !job.is_null() && AssignProcessToJobObject(job, child.as_raw_handle() as _) != 0 {
@@ -316,6 +322,7 @@ fn start_app(s: &Service, log_dir: &Path) -> Result<(), String> {
     Err(format!("{} didn't answer within 10 minutes", name(s)))
 }
 
+#[cfg(windows)]
 /// From here on, Windows ends what's in the job when the tray lets go of it: quitting while an app is closing leaves
 /// nothing behind.
 fn end_with_us(job: isize) {
@@ -331,8 +338,11 @@ fn end_with_us(job: isize) {
 
 /// Close an app the tray started: ask it first, then end what's left of what the tray started.
 fn stop_app(s: &Service, log_dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
+    use crate::win::CommandExt;
+    #[cfg(windows)]
     use windows_sys::Win32::Foundation::CloseHandle;
+    #[cfg(windows)]
     use windows_sys::Win32::System::JobObjects::TerminateJobObject;
     let pid = read_pid(s, log_dir).filter(|p| alive(*p, &program(s)));
     let job = JOBS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|j| j.remove(&s.id));
@@ -340,6 +350,7 @@ fn stop_app(s: &Service, log_dir: &Path) -> Result<(), String> {
     if pid.is_none() && job.is_none() {
         return if state(s).up { Err(format!("{} is running but the tray didn't start it", name(s))) } else { Ok(()) };
     }
+    #[cfg(windows)]
     if let Some(j) = job {
         end_with_us(j);
     }
@@ -350,12 +361,18 @@ fn stop_app(s: &Service, log_dir: &Path) -> Result<(), String> {
         }
     }
     if let Some(j) = job {
+        #[cfg(unix)]
+        crate::linux::proc::end_tree(j as u32);
+        #[cfg(windows)]
         unsafe {
             TerminateJobObject(j as _, 0);
             CloseHandle(j as _);
         }
     } else if let Some(p) = pid.filter(|p| alive(*p, &program(s))) {
         // started before the tray was last restarted: its process and the ones under it
+        #[cfg(unix)]
+        crate::linux::proc::end_tree(p);
+        #[cfg(windows)]
         let _ = std::process::Command::new("taskkill").args(["/pid", &p.to_string(), "/t", "/f"]).creation_flags(NO_WINDOW).output();
     }
     crate::log(&format!("{} closed", s.id));
@@ -424,6 +441,20 @@ pub fn ours(s: &Service, log_dir: &Path) -> bool {
     pid(s, log_dir).is_some()
 }
 
+#[cfg(unix)]
+fn alive(pid: u32, exe: &Path) -> bool {
+    crate::linux::proc::is(pid, exe)
+}
+
+/// End `pid` only if it is still this server's program (a stale pid file mustn't end something else).
+#[cfg(unix)]
+fn kill(pid: u32, exe: &Path) -> bool {
+    alive(pid, exe) && {
+        crate::linux::proc::end_tree(pid);
+        true
+    }
+}
+
 fn last_line(log: &Path) -> String {
     std::fs::read_to_string(log)
         .ok()
@@ -431,6 +462,7 @@ fn last_line(log: &Path) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
 fn image_matches(h: windows_sys::Win32::Foundation::HANDLE, exe: &Path) -> bool {
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
     let mut buf = [0u16; 520];
@@ -440,6 +472,7 @@ fn image_matches(h: windows_sys::Win32::Foundation::HANDLE, exe: &Path) -> bool 
         == exe.file_name().map(|n| n.to_ascii_lowercase())
 }
 
+#[cfg(windows)]
 fn alive(pid: u32, exe: &Path) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -454,6 +487,7 @@ fn alive(pid: u32, exe: &Path) -> bool {
     }
 }
 
+#[cfg(windows)]
 /// End `pid` only if it is still this server's program (a stale pid file mustn't end something else).
 fn kill(pid: u32, exe: &Path) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -476,9 +510,11 @@ fn kill(pid: u32, exe: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[allow(unused_imports)]
     use super::*;
 
     /// A start file whose app starts another program: both end with the job, by closing it or by the tray going away.
+    #[cfg(windows)]
     #[test]
     fn closing_leaves_nothing_behind() {
         use std::os::windows::io::AsRawHandle;

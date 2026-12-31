@@ -1,6 +1,6 @@
 # QwkTray's docs
 
-QwkTray is a Windows tray app that runs AI models on your own PC and shares them between your apps, through one local address: the gateway, `http://127.0.0.1:8090/v1`.
+QwkTray is a tray app for Windows and Linux that runs AI models on your own PC and shares them between your apps, through one local address: the gateway, `http://127.0.0.1:8090/v1`.
 
 | Page | Read it to |
 |---|---|
@@ -11,6 +11,7 @@ QwkTray is a Windows tray app that runs AI models on your own PC and shares them
 | [addons.md](addons.md) | Write an add-on: a program that runs beside the tray |
 | [how-it-works.md](how-it-works.md) | Understand the code before changing it |
 | [building.md](building.md) | Build, test and release it |
+| [linux.md](linux.md) | Install, use and build it on Linux, and what differs from Windows |
 
 ## Give them to an LLM
 The pages are plain Markdown, and they come with the app: they always describe the version you have.

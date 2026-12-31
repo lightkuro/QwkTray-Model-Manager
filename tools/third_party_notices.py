@@ -1,10 +1,10 @@
 """Write THIRD-PARTY-NOTICES.txt: the licenses of everything built into the program.
 
-usage: python tools/third_party_notices.py [--project DIR] [--features "a b"] [--out FILE]
+usage: python tools/third_party_notices.py [--linux] [--project DIR] [--features "a b"] [--out FILE]
 
 Reads `cargo metadata` and the license files in Cargo's own copies of the crates (nothing is downloaded or
 installed). Crates used only while building or testing are left out. Works for any Cargo project; run it again
-after changing dependencies.
+after changing dependencies. With --linux: what the Linux programs are built from, in THIRD-PARTY-NOTICES-LINUX.txt.
 """
 import argparse
 import json
@@ -13,7 +13,6 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
-TARGET = "x86_64-pc-windows-msvc"
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|copyright|.*notice|unlicense|ofl|patents)", re.I)
 NOT_TEXT = {".rs", ".py", ".html", ".json", ".toml", ".png", ".svg"}
 
@@ -21,8 +20,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--project", type=Path, default=Path(__file__).resolve().parent.parent)
 ap.add_argument("--features", default="")
 ap.add_argument("--out", type=Path)
+ap.add_argument("--linux", action="store_true")
 args = ap.parse_args()
-out = args.out or args.project / "THIRD-PARTY-NOTICES.txt"
+TARGET = "x86_64-unknown-linux-gnu" if args.linux else "x86_64-pc-windows-msvc"
+out = args.out or args.project / ("THIRD-PARTY-NOTICES-LINUX.txt" if args.linux else "THIRD-PARTY-NOTICES.txt")
 
 
 def run(*cmd):
