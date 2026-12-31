@@ -715,6 +715,8 @@ fn wire_ui(ui: &PanelWindow) {
             if !win::button_down() {
                 return;
             }
+            #[cfg(unix)]
+            DRAGGED.set(true);
             ui.window().with_winit_window(|w| {
                 let _ = w.drag_window();
             });
@@ -736,6 +738,11 @@ fn wire_ui(ui: &PanelWindow) {
             }),
             winit::event::WindowEvent::Moved(p) => {
                 let pos = (p.x, p.y);
+                // (Linux' desktops move windows by themselves too, to fit them on the screen: that isn't the user's choice)
+                #[cfg(unix)]
+                if !DRAGGED.get() {
+                    return EventResult::Propagate;
+                }
                 later(move |a| {
                     if a.visible && a.placed != Some(pos) && pos.0 > -30000 {
                         a.moved_at = Instant::now();
@@ -5187,6 +5194,8 @@ fn show_panel(a: &mut App, anchor: Option<(i32, i32)>) {
 }
 
 fn place(a: &mut App) {
+    #[cfg(unix)]
+    DRAGGED.set(false);
     let w = a.ui.window();
     let size = w.size();
     let (pw, ph) = (size.width as i32, size.height as i32);
@@ -5272,6 +5281,9 @@ fn to_front(hwnd: isize) {
 // ---- a folder's models, beside the model menu ----
 
 thread_local! {
+    /// The user dragged the panel or the widget since it was last put somewhere.
+    #[cfg(unix)]
+    static DRAGGED: Cell<bool> = const { Cell::new(false) };
     /// The window made next must not take the keyboard.
     static QUIET: Cell<bool> = const { Cell::new(false) };
     /// The window made next gets a taskbar button. Asking for one right after it's shown is too early for Windows.

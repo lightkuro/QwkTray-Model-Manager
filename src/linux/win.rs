@@ -404,6 +404,41 @@ fn start(mut c: std::process::Command, what: &str) {
     }
 }
 
+/// Tell the desktop that the user is starting a program, so that its window may come to the front: otherwise GNOME opens it
+/// behind the others and only says that it's ready. The answer is what the program has to know. (X11's startup notification,
+/// which GNOME and KDE accept from a window on Wayland as well.)
+fn announce(name: &str, desktop_file: &str) -> Option<String> {
+    use x11rb::protocol::{Event, xproto::{CreateWindowAux, WindowClass}};
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let root = c.setup().roots.get(screen)?.root;
+    let atom = |n: &str| Some(c.intern_atom(false, n.as_bytes()).ok()?.reply().ok()?.atom);
+    let (first, more) = (atom("_NET_STARTUP_INFO_BEGIN")?, atom("_NET_STARTUP_INFO")?);
+    let w = c.generate_id().ok()?;
+    let look = CreateWindowAux::new().override_redirect(1).event_mask(EventMask::PROPERTY_CHANGE);
+    c.create_window(0, w, root, -10, -10, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &look).ok()?;
+    // what time it is for the desktop: a change of our own comes back with it
+    c.change_property8(PropMode::REPLACE, w, more, AtomEnum::STRING, b"").ok()?;
+    c.flush().ok()?;
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let time = loop {
+        match c.poll_for_event().ok()? {
+            Some(Event::PropertyNotify(e)) if e.window == w => break e.time,
+            Some(_) => {}
+            None if std::time::Instant::now() >= until => return None,
+            None => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+    };
+    let id = format!("qwktray-{}-{w}_TIME{time}", std::process::id());
+    let text = format!("new: ID=\"{id}\" NAME=\"{name}\" SCREEN={screen} APPLICATION_ID=\"{desktop_file}.desktop\" TIMESTAMP={time}\0");
+    for (i, part) in text.as_bytes().chunks(20).enumerate() {
+        let mut data = [0u8; 20];
+        data[..part.len()].copy_from_slice(part);
+        c.send_event(false, root, EventMask::PROPERTY_CHANGE, ClientMessageEvent::new(8, w, if i == 0 { first } else { more }, data)).ok()?;
+    }
+    c.sync().ok()?;
+    Some(id)
+}
+
 /// Open an address or a folder with the app the user has for it.
 pub fn shell_open(target: &str) {
     let mut c = std::process::Command::new("xdg-open");
@@ -428,6 +463,12 @@ pub fn program(p: &Path) -> std::process::Command {
 pub fn shell_run(p: &Path, args: &str) {
     let mut c = program(p);
     c.args(args.split_whitespace());
+    // (only for QwkChat: with a program that doesn't answer to it, the pointer would show it as starting for a while)
+    if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("qwkchat"))
+        && let Some(id) = x().and_then(|_| announce("QwkChat", "qwkchat"))
+    {
+        c.env("DESKTOP_STARTUP_ID", &id).env("XDG_ACTIVATION_TOKEN", &id);
+    }
     start(c, &p.display().to_string());
 }
 
