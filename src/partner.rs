@@ -573,7 +573,7 @@ impl Two {
         if let Some(k) = kept {
             match link::unseal(&unbase64(&k.secret)).and_then(|s| Secret::try_from(s).ok()) {
                 Some(secret) => *lock(&self.peer) = Some(Peer { name: k.name, addrs: k.addrs, secret }),
-                None => crate::log("multi-device sharing: the pairing can't be read by this Windows user: pair again"),
+                None => crate::log("multi-device sharing: the pairing can't be read by this user: pair again"),
             }
         }
     }
@@ -582,7 +582,7 @@ impl Two {
         if let Some(file) = lock(&self.file).clone() {
             match &p {
                 Some(p) => {
-                    let kept = Kept { name: p.name.clone(), addrs: p.addrs.clone(), secret: base64(&link::seal(&p.secret).ok_or("Windows couldn't encrypt the pairing")?) };
+                    let kept = Kept { name: p.name.clone(), addrs: p.addrs.clone(), secret: base64(&link::seal(&p.secret).ok_or("the pairing couldn't be encrypted")?) };
                     let tmp = file.with_extension("tmp");
                     std::fs::write(&tmp, serde_json::to_string_pretty(&kept).unwrap_or_default()).and_then(|_| std::fs::rename(&tmp, &file)).map_err(|e| format!("couldn't save the pairing: {e}"))?;
                 }

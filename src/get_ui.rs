@@ -411,7 +411,7 @@ fn start_big(a: &mut App, b: &'static get::Big) {
         a.get.error = "Wait for the current step to finish, then click Get again.".into();
         return;
     }
-    if let Some(free) = net::disk_free(&PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())).filter(|f| *f < b.bytes() + (8 << 30)) {
+    if let Some(free) = net::disk_free(&crate::win::local_data().unwrap_or_default()).filter(|f| *f < b.bytes() + (8 << 30)) {
         a.get.error = format!("Not enough space: {} needs about {}, and {} is free on that disk.", b.label, get::size_text(b.bytes() + (8 << 30)), get::size_text(free));
         return;
     }

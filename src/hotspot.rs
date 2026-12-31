@@ -4,10 +4,16 @@
 
 use std::ffi::c_void;
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
+#[cfg(windows)]
 use crate::win::wide;
+
+#[cfg(unix)]
+use crate::linux::dl::{FreeLibrary, GetProcAddress, HMODULE, LoadLibrary};
 
 const NVAPI_INITIALIZE: u32 = 0x0150_e828;
 const NVAPI_UNLOAD: u32 = 0xd22b_dd7e;
@@ -124,7 +130,10 @@ impl Hotspot {
     }
 
     unsafe fn open_inner() -> Option<Hotspot> {
+        #[cfg(windows)]
         let lib = unsafe { LoadLibraryW(wide("nvapi64.dll").as_ptr()) };
+        #[cfg(unix)]
+        let lib = unsafe { LoadLibrary("libnvidia-api.so.1") };
         if lib.is_null() {
             return None;
         }

@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=QwkTray
+GenericName=Local AI models
+Comment=Runs AI models on this PC and shares them between your apps
+Exec=qwktray
+Icon=qwktray
+Terminal=false
+Categories=Utility;
+Keywords=AI;LLM;llama;model;GPU;VRAM;
+StartupWMClass=qwktray
+StartupNotify=false
+Actions=settings;stop;quit;
+
+[Desktop Action settings]
+Name=Settings
+Exec=qwktray --settings
+
+[Desktop Action stop]
+Name=Stop the model
+Exec=qwktray --stop
+
+[Desktop Action quit]
+Name=Quit QwkTray
+Exec=qwktray --quit

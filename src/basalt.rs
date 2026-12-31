@@ -24,7 +24,7 @@ const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 // ---- where it is ---------------------------------------------------------------------------------------------
 
 pub fn exe(dir: &Path) -> PathBuf {
-    dir.join("bin").join("basalt.exe")
+    dir.join("bin").join(if cfg!(windows) { "basalt.exe" } else { "basalt" })
 }
 
 /// The Basalt folder in a folder someone picked: that one, the one above its `bin`, or the only one inside it (what
@@ -44,7 +44,7 @@ pub fn folder(picked: &Path) -> Option<PathBuf> {
 
 /// What the folder seems to lack. Only a hint: Basalt may find it somewhere else.
 pub fn lacks(dir: &Path) -> Option<&'static str> {
-    if !dir.join(r".venv\Scripts\python.exe").is_file() {
+    if !dir.join(if cfg!(windows) { r".venv\Scripts\python.exe" } else { ".venv/bin/python" }).is_file() {
         return Some("It has no Python environment yet (.venv). Basalt's install guide says how to make it.");
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -52,7 +52,7 @@ pub fn lacks(dir: &Path) -> Option<&'static str> {
     let has = |d: &Path| {
         std::fs::read_dir(d).is_ok_and(|l| l.flatten().any(|f| {
             let n = f.file_name().to_string_lossy().to_ascii_lowercase();
-            n.starts_with("cublas64_") && n.ends_with(".dll")
+            if cfg!(windows) { n.starts_with("cublas64_") && n.ends_with(".dll") } else { n.starts_with("libcublas.so") }
         }))
     };
     let places = [dir.join("bin"), cuda.join("bin"), cuda.join(r"bin\x64")].into_iter().chain(std::env::split_paths(&path));
@@ -354,7 +354,7 @@ fn settle() {
 
 /// Start `m` and wait until it's loaded, so that a start that fails can say why.
 pub fn start(dir: &Path, m: &BasaltModel, think: &Think, log_dir: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    use crate::win::CommandExt;
     let exe = exe(dir);
     if !exe.is_file() {
         return Err(if dir.as_os_str().is_empty() { "Choose Basalt's folder first (Settings › Models)".into() } else { format!("{} isn't there", exe.display()) });
@@ -384,7 +384,7 @@ pub fn start(dir: &Path, m: &BasaltModel, think: &Think, log_dir: &Path) -> Resu
         .env("PYTHONUTF8", "1")
         .creation_flags(NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("couldn't run basalt.exe: {e}"))?;
+        .map_err(|e| format!("couldn't run Basalt: {e}"))?;
     let pids = file_of(log_dir, &m.name, "pid");
     let _ = std::fs::write(&pids, mark(child.id()));
     let began = Instant::now();
@@ -433,12 +433,16 @@ fn why(log: &str) -> String {
 
 /// End the server the tray started for `name`, and everything it started.
 pub fn stop(log_dir: &Path, name: &str, port: u16) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
+    use crate::win::CommandExt;
     let pf = file_of(log_dir, name, "pid");
     let ours: Vec<u32> = ours(&std::fs::read_to_string(&pf).unwrap_or_default(), sys::started_at);
     for pid in &ours {
         // (the first takes the others along, unless it was gone already)
         if sys::started_at(*pid).is_some() {
+            #[cfg(unix)]
+            crate::linux::proc::end_tree(*pid);
+            #[cfg(windows)]
             let _ = std::process::Command::new("taskkill").args(["/pid", &pid.to_string(), "/t", "/f"]).creation_flags(NO_WINDOW).output();
         }
     }
@@ -579,8 +583,9 @@ mod tests {
             assert_eq!(folder(picked).as_ref(), Some(&one));
         }
         assert!(lacks(&one).is_some_and(|l| l.contains(".venv")));
-        std::fs::create_dir_all(root.join(r"basalt-v2\bin")).unwrap();
-        std::fs::write(root.join(r"basalt-v2\bin\basalt.exe"), "").unwrap();
+        let two = exe(&root.join("basalt-v2"));
+        std::fs::create_dir_all(two.parent().unwrap()).unwrap();
+        std::fs::write(two, "").unwrap();
         assert_eq!(folder(&root), None, "two of them: which one?");
         let _ = std::fs::remove_dir_all(&root);
     }

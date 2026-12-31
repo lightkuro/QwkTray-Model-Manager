@@ -9,7 +9,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::windows::process::CommandExt;
+use crate::win::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +19,12 @@ use std::time::Duration;
 const NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn tailscale_exe() -> Option<PathBuf> {
-    let p = PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe");
+    let p = PathBuf::from(if cfg!(windows) { r"C:\Program Files\Tailscale\tailscale.exe" } else { "/usr/bin/tailscale" });
     if p.is_file() {
         return Some(p);
     }
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join("tailscale.exe")).find(|p| p.is_file())
+    std::env::split_paths(&path).map(|d| d.join(if cfg!(windows) { "tailscale.exe" } else { "tailscale" })).find(|p| p.is_file())
 }
 
 fn tailscale(args: &[&str]) -> Result<String, String> {

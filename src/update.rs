@@ -6,9 +6,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Deserialize;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::*;
 
 use crate::net;
+#[cfg(windows)]
 use crate::win::wide;
 
 const RELEASES: &str = "https://github.com/lightkuro/QwkTray-Model-Manager/releases";
@@ -60,6 +62,7 @@ pub fn chat(exe: &Path) -> Chat {
     }
 }
 
+#[cfg(windows)]
 /// Does a program's version information name it a private build? (QwkChat's build.rs says so when it has any.)
 fn own_build(exe: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -83,6 +86,15 @@ fn own_build(exe: &Path) -> bool {
         })
     }
 }
+
+/// (Programs for Linux have no version information to say so.)
+#[cfg(unix)]
+fn own_build(_exe: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+use crate::linux::net::signed;
 
 /// What the installer is told to do. The parts are named each time, as it would otherwise repeat the last choice:
 /// after an update of the tray alone, QwkChat would never be updated again.
@@ -125,6 +137,7 @@ fn newer(offered: &str, current: &str) -> bool {
     matches!((version(offered), version(current)), (Some(o), Some(c)) if o > c)
 }
 
+#[cfg(windows)]
 /// Whether `signature` (r then s) is the key's over `data`.
 fn signed(data: &[u8], signature: &[u8], key: &[u8; 64]) -> bool {
     let mut hash = net::Sha256::new();
@@ -272,6 +285,7 @@ mod tests {
         assert!(!newer("9.9.9-beta", "1.0.0"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_private_build_is_told_from_a_public_one() {
         let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());

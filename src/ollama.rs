@@ -125,8 +125,7 @@ fn models(hub: &Hub, loaded: bool) -> Vec<Value> {
             let stat = file.as_deref().and_then(crate::files::stat);
             // a Strata preset is as old as its launch file
             let since = stat.map(|s| s.modified).or_else(|| {
-                let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-                crate::files::stat(&local.join(format!(r"Strata\launch\{}.json", m.id))).map(|s| s.modified)
+                crate::files::stat(&crate::win::strata_data()?.join("launch").join(format!("{}.json", m.id))).map(|s| s.modified)
             });
             let gb = |g: f64| (g * (1u64 << 30) as f64) as u64;
             let size = stat.map(|s| s.len).unwrap_or(gb(m.vram + m.ram_all));

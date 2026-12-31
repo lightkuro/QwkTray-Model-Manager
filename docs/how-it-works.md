@@ -1,6 +1,6 @@
 # How QwkTray works
 
-QwkTray is one Windows program (Rust, with a Slint interface). It shows a tray icon and panel, starts and stops model servers, and runs a local HTTP gateway that other apps call. The models run in separate programs. The tray only manages them and passes requests to them.
+QwkTray is one program for Windows and Linux (Rust, with a Slint interface). This page describes it on Windows; [linux.md](linux.md#how-the-code-is-split) says how the Linux version is split off. It shows a tray icon and panel, starts and stops model servers, and runs a local HTTP gateway that other apps call. The models run in separate programs. The tray only manages them and passes requests to them.
 
 This page is for people changing the code. To build and test, see [building.md](building.md). For the HTTP API, see [gateway.md](gateway.md).
 

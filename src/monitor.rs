@@ -445,7 +445,7 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
             s.ram.used,
             s.ram.total,
             level(s.ram.used / s.ram.total * 100.0, pct, 97.0),
-            format!("{:.1} of {:.1} GB. If RAM fills up, Windows pages out and the model reads experts from disk, which is much slower.", s.ram.used, s.ram.total),
+            format!("{:.1} of {:.1} GB. If RAM fills up, the system swaps and the model reads experts from disk, which is much slower.", s.ram.used, s.ram.total),
         ),
         "ram" => Reading::unknown("RAM", ""),
         "context" => {
@@ -503,11 +503,11 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
                     spark: String::new(),
                 }
             }
-            None => Reading::unknown("GPU shared", "Windows' GPU counters aren't available."),
+            None => Reading::unknown("GPU shared", if cfg!(windows) { "Windows' GPU counters aren't available." } else { "The graphics driver doesn't say." }),
         },
         "gpu" => match s.gpu.and_then(|g| g.util) {
             Some(u) => percent("GPU load", u as f64, 0, format!("{} utilization", s.gpu_name)),
-            None => Reading::unknown("GPU load", "Strata reports it while it runs."),
+            None => Reading::unknown("GPU load", if cfg!(windows) { "Strata reports it while it runs." } else { "The graphics driver gives none." }),
         },
         "cache" => match speed.last().and_then(|p| p.hit).filter(|_| live) {
             Some(h) => percent(
@@ -602,7 +602,7 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
                     spark: String::new(),
                 }
             }
-            None => Reading::unknown("GPU temp", "Strata reports it while it runs."),
+            None => Reading::unknown("GPU temp", if cfg!(windows) { "Strata reports it while it runs." } else { "The graphics driver gives none." }),
         },
         "hotspot" => match s.gpu.and_then(|g| g.hotspot) {
             Some(t) => {
@@ -640,6 +640,7 @@ fn reading(key: &str, sub: bool, s: &Sample, speed: &Speed, loaded: bool, live: 
                     ..Reading::unknown("CPU temp", &format!("Processor temperature, from {via}."))
                 }
             }
+            None if cfg!(unix) => Reading::unknown("CPU temp", "The kernel has no temperature sensor for this processor."),
             None => Reading::unknown("CPU temp", "Windows can't read it by itself. Turn on CPU temperature in Settings › Extensions, or run one of these:\nMSI Afterburner (tick CPU temperature under Monitoring)\nHWiNFO (turn on Shared Memory Support)\nCore Temp"),
         },
         "last" => match m.and_then(|m| m.requests.first()) {

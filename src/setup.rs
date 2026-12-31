@@ -14,26 +14,43 @@ pub const OPENCODE: &str = "opencode";
 
 /// What the page can look for: key, name, what it's for, and exactly where it looks.
 pub const PLACES: [(&str, &str, &str, &str); 4] = [
-    (STRATA, "Strata", "Runs large models by keeping their busiest parts on the GPU", r"PATH and %LOCALAPPDATA%\Strata"),
-    (LLAMA, "llama.cpp", "Runs GGUF models", r"PATH, C:\llama.cpp and %LOCALAPPDATA%\Programs\llama.cpp"),
-    (JAN, "Jan's models", "Uses the models Jan downloaded, where they are", r"%APPDATA%\Jan (its settings, and its models folder)"),
-    (OPENCODE, "OpenCode", "A button to open it with your model", r"%LOCALAPPDATA%\Programs\ai.opencode.desktop"),
+    (STRATA, "Strata", "Runs large models by keeping their busiest parts on the GPU", if cfg!(windows) { r"PATH and %LOCALAPPDATA%\Strata" } else { "PATH and ~/.local/share/strata" }),
+    (LLAMA, "llama.cpp", "Runs GGUF models", if cfg!(windows) { r"PATH, C:\llama.cpp and %LOCALAPPDATA%\Programs\llama.cpp" } else { "PATH, ~/llama.cpp and ~/llama.cpp/build/bin" }),
+    (JAN, "Jan's models", "Uses the models Jan downloaded, where they are", if cfg!(windows) { r"%APPDATA%\Jan (its settings, and its models folder)" } else { "~/.config/Jan and ~/.local/share/Jan (its settings, and its models folder)" }),
+    (OPENCODE, "OpenCode", "A button to open it with your model", if cfg!(windows) { r"%LOCALAPPDATA%\Programs\ai.opencode.desktop" } else { "PATH (its desktop app)" }),
 ];
 
 /// What was found for one of them: where, and a few words about it. None: looked, and it isn't there.
 pub type Found = Option<(PathBuf, String)>;
 
+#[cfg(windows)]
 fn local() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+    crate::win::local_data().unwrap_or_default()
 }
 
 pub fn strata() -> Option<PathBuf> {
-    config::find_on_path(&["strata.cmd", "strata.exe", "strata.bat"])
-        .or_else(|| Some(local().join(r"Strata\terminal\current\bin\strata.cmd")).filter(|p| p.is_file()))
+    let names: &[&str] = if cfg!(windows) { &["strata.cmd", "strata.exe", "strata.bat"] } else { &["strata"] };
+    let own = || crate::win::strata_data().map(|d| d.join("terminal").join("current").join("bin").join(names[0]));
+    config::find_on_path(names).or_else(|| own().filter(|p| p.is_file()))
 }
 
 pub fn opencode() -> PathBuf {
+    #[cfg(unix)]
+    return config::find_on_path(&["opencode-desktop", "ai.opencode.desktop", "OpenCode"]).or_else(|| Some(PathBuf::from("/opt/OpenCode/opencode-desktop")).filter(|p| p.is_file())).unwrap_or_default();
+    #[cfg(windows)]
     local().join(r"Programs\ai.opencode.desktop\opencode-desktop.exe")
+}
+
+#[cfg(windows)]
+fn usual_llama() -> [PathBuf; 2] {
+    [PathBuf::from(r"C:\llama.cpp"), local().join(r"Programs\llama.cpp")]
+}
+
+/// Unpacked, or built there.
+#[cfg(unix)]
+fn usual_llama() -> [PathBuf; 2] {
+    let d = crate::win::home().join("llama.cpp");
+    [d.clone(), d.join("build").join("bin")]
 }
 
 /// The folder llama-server is in: the one the settings name, else on PATH or in the usual places.
@@ -41,8 +58,8 @@ fn llama_dir(set: &Path) -> Option<PathBuf> {
     let has = |d: &PathBuf| crate::llama::server_exe(d).is_file();
     Some(set.to_path_buf())
         .filter(has)
-        .or_else(|| config::find_on_path(&["llama-server.exe"]).and_then(|p| p.parent().map(Path::to_path_buf)))
-        .or_else(|| [PathBuf::from(r"C:\llama.cpp"), local().join(r"Programs\llama.cpp")].into_iter().find(has))
+        .or_else(|| config::find_on_path(&[if cfg!(windows) { "llama-server.exe" } else { "llama-server" }]).and_then(|p| p.parent().map(Path::to_path_buf)))
+        .or_else(|| usual_llama().into_iter().find(has))
 }
 
 fn count(n: usize, what: &str) -> String {

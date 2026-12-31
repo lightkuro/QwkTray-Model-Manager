@@ -2,9 +2,9 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::windows::process::CommandExt;
+use crate::win::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -223,10 +223,7 @@ pub fn run(strata: &Path, args: &[&str], log_dir: &Path, name: &str) -> (bool, S
         Ok((a, b)) => (Stdio::from(a), Stdio::from(b)),
         Err(_) => (Stdio::null(), Stdio::null()),
     };
-    let status = Command::new("cmd.exe")
-        .arg("/d")
-        .arg("/c")
-        .arg(strata)
+    let status = crate::win::script(strata)
         .args(args)
         .stdin(Stdio::null())
         .stdout(out)

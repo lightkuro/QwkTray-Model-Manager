@@ -220,7 +220,7 @@ fn gateway() -> Result<u16, String> {
     if up() {
         return Ok(port);
     }
-    let _ = std::process::Command::new(&paths.exe).spawn();
+    let _ = crate::win::program(&paths.exe).spawn();
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(500));
         if up() {
@@ -248,12 +248,8 @@ fn folder(a: &Access, kind: &str) -> PathBuf {
 }
 
 fn stamp() -> String {
-    let t = unsafe {
-        let mut st = std::mem::zeroed();
-        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
-        st
-    };
-    format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    let [year, month, day, hour, minute, second] = crate::win::now_parts();
+    format!("{year:04}-{month:02}-{day:02} {hour:02}.{minute:02}.{second:02}")
 }
 
 fn call(name: &str, args: &Value, a: &Access) -> Result<Value, String> {
@@ -416,6 +412,18 @@ fn wav_seconds(w: &[u8]) -> f64 {
     0.0
 }
 
+/// With whichever of these the desktop has.
+#[cfg(unix)]
+fn play(path: &Path) {
+    use crate::win::CommandExt;
+    use std::process::Stdio;
+    let start = |p: &str| std::process::Command::new(p).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0).spawn().ok();
+    if let Some(mut c) = ["pw-play", "paplay", "aplay"].into_iter().find_map(start) {
+        std::thread::spawn(move || c.wait());
+    }
+}
+
+#[cfg(windows)]
 fn play(path: &Path) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
     let w = crate::win::wide(&path.display().to_string());

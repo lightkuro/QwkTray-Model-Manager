@@ -27,13 +27,16 @@ pub struct Found {
 
 /// Jan's models folder: `<data_folder>\llamacpp\models`, with the data folder from Jan's own settings (it can be moved).
 pub fn jan_models_dir() -> Option<PathBuf> {
-    let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
-    let data = std::fs::read_to_string(appdata.join(r"Jan\settings.json"))
+    #[cfg(windows)]
+    let (settings, usual) = (PathBuf::from(std::env::var_os("APPDATA")?).join("Jan"), PathBuf::from(std::env::var_os("APPDATA")?).join("Jan"));
+    #[cfg(unix)]
+    let (settings, usual) = (crate::linux::dirs::config_home().join("Jan"), crate::linux::dirs::data_home().join("Jan"));
+    let data = std::fs::read_to_string(settings.join("settings.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v["data_folder"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| appdata.join(r"Jan\data"));
-    let dir = data.join(r"llamacpp\models");
+        .unwrap_or_else(|| usual.join("data"));
+    let dir = data.join("llamacpp").join("models");
     dir.is_dir().then_some(dir)
 }
 
@@ -78,7 +81,7 @@ pub fn scan(dir: &Path) -> Vec<Found> {
                     continue;
                 }
                 let resolve = |rel: Option<String>, fallback: &str| -> Option<PathBuf> {
-                    let from_yml = rel.and_then(|r| data.as_ref().map(|d| d.join(r.replace('/', "\\"))));
+                    let from_yml = rel.and_then(|r| data.as_ref().map(|d| d.join(r.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR))));
                     from_yml.filter(|f| f.is_file()).or_else(|| Some(p.join(fallback)).filter(|f| f.is_file()))
                 };
                 let Some(gguf) = resolve(get("model_path"), "model.gguf") else { continue };
@@ -220,7 +223,7 @@ mod tests {
     fn reads_jan_and_loose_models_and_keeps_edits_on_rescan() {
         let root = std::env::temp_dir().join(format!("qwen-tray-folders-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let models = root.join(r"data\llamacpp\models");
+        let models = root.join("data/llamacpp/models");
         // Jan: vision + MTP, an embedding model (left out), and a loose GGUF with a split second part (left out)
         let g = models.join("Gemma4-12B-Q4_K_M");
         for f in ["model.gguf", "mmproj.gguf", "mtp.gguf"] {
@@ -230,8 +233,8 @@ mod tests {
             &g.join("model.yml"),
             "model_path: llamacpp/models/Gemma4-12B-Q4_K_M/model.gguf\nmmproj_path: llamacpp/models/Gemma4-12B-Q4_K_M/mmproj.gguf\nname: Gemma4 12B\nembedding: false\nexpert_count: 0\nmtp_model_path: llamacpp/models/Gemma4-12B-Q4_K_M/mtp.gguf\nmtp: true\nspec_type: draft-mtp\nctx_size: 32768\n",
         );
-        write(&models.join(r"mini\model.gguf"), "x");
-        write(&models.join(r"mini\model.yml"), "model_path: llamacpp/models/mini/model.gguf\nname: mini\nembedding: true\n");
+        write(&models.join("mini/model.gguf"), "x");
+        write(&models.join("mini/model.yml"), "model_path: llamacpp/models/mini/model.gguf\nname: mini\nembedding: true\n");
         write(&models.join("Big Model-00001-of-00002.gguf"), "x");
         write(&models.join("Big Model-00002-of-00002.gguf"), "x");
 

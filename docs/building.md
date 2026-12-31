@@ -6,7 +6,7 @@ For how the code works, see [how-it-works.md](how-it-works.md). Commands below a
 
 ## What you need to build
 
-- Windows.
+- Windows. For Linux, see [linux.md](linux.md#build-it).
 - A recent stable [Rust](https://rustup.rs) with the Microsoft C++ build tools. The crate uses the 2024 edition.
 - PowerShell 7 for the release and installer scripts.
 - Only for releases: Python (license notices) and [Inno Setup](https://jrsoftware.org/isinfo.php) (installer).

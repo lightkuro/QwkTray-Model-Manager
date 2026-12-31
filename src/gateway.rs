@@ -108,6 +108,11 @@ impl TextState {
 }
 
 /// A message for apps, which may be on other devices: files by their names, without the folders they're in.
+#[cfg(unix)]
+pub use crate::linux::without_folders;
+
+/// A message for apps, which may be on other devices: files by their names, without the folders they're in.
+#[cfg(windows)]
 pub fn without_folders(text: &str) -> String {
     let b = text.as_bytes();
     // a drive's letter and what follows it. Its bytes are never part of a longer character, so cutting there is fine
@@ -1387,8 +1392,8 @@ impl Hub {
                 }
             } else {
                 // Strata: its launch config says whether it reads pictures; effort is per request
-                let cfg = std::env::var_os("LOCALAPPDATA")
-                    .map(|l| PathBuf::from(l).join(format!(r"Strata\launch\{}.json", t.id)))
+                let cfg = crate::win::strata_data()
+                    .map(|l| l.join("launch").join(format!("{}.json", t.id)))
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                     .unwrap_or(Value::Null);
@@ -2931,8 +2936,8 @@ pub fn remove_output(comfy_dir: &Path, kind: &str, sub: &str, file: &str) {
         return;
     }
     let mut dirs = vec![comfy_dir.join(kind)];
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join(r"Comfy-Desktop\ComfyUI-Shared").join(kind));
+    if let Some(local) = crate::win::local_data() {
+        dirs.push(local.join("Comfy-Desktop").join("ComfyUI-Shared").join(kind));
     }
     for d in dirs {
         let p = if sub.is_empty() { d.join(file) } else { d.join(sub).join(file) };
@@ -3240,6 +3245,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // (Linux has its own test, in linux/mod.rs)
     fn apps_see_files_without_their_folders() {
         for (said, told) in [
             (r"C:\Users\some one\my models\a b.basalt: C:\Users\some one\my models\a b.basalt: version 0", "a b.basalt: a b.basalt: version 0"),

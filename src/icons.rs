@@ -1,7 +1,9 @@
 //! Tray icons drawn at run time for the "color" and "pie" styles (the "dot" style uses the prebuilt PNGs).
 //! Layers per size come from tools/make_assets.py as raw bytes: the bare tile (RGBA) and the logo (alpha).
 
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
 
 macro_rules! layers {
@@ -88,6 +90,12 @@ pub fn draw(style: Style, status: &str, fraction: f32, want: i32) -> (i32, Vec<u
     (px, out)
 }
 
+#[cfg(unix)]
+pub fn hicon(px: i32, rgba: &[u8]) -> crate::tray::HICON {
+    vec![crate::tray::from_rgba(px, rgba)]
+}
+
+#[cfg(windows)]
 pub fn hicon(px: i32, rgba: &[u8]) -> HICON {
     unsafe {
         let mut bi: BITMAPINFO = std::mem::zeroed();

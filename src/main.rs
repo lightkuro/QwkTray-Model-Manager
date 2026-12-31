@@ -17,12 +17,15 @@ mod get;
 mod get_ui;
 mod gguf;
 mod guide;
+#[cfg_attr(unix, path = "linux/cputemp.rs")]
 mod cputemp;
 mod hotspot;
 mod icons;
 mod image_apps;
 mod jobs;
 mod link;
+#[cfg(unix)]
+mod linux;
 mod llama;
 mod mcp;
 mod monitor;
@@ -37,11 +40,15 @@ mod speedtest;
 mod share;
 mod strata;
 mod sys;
+#[cfg(windows)]
 mod temp_link;
+#[cfg_attr(unix, path = "linux/tempget.rs")]
 mod tempget;
+#[cfg_attr(unix, path = "linux/tray.rs")]
 mod tray;
 mod turns;
 mod update;
+#[cfg_attr(unix, path = "linux/win.rs")]
 mod win;
 
 use std::cell::{Cell, RefCell};
@@ -76,12 +83,8 @@ fn set_backend(p: &Paths) {
 
 pub fn log(msg: &str) {
     let Some(path) = LOG.get() else { return };
-    let t = unsafe {
-        let mut st = std::mem::zeroed();
-        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
-        st
-    };
-    let line = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} {msg}\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let [year, month, day, hour, minute, second] = win::now_parts();
+    let line = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {msg}\n");
     if std::fs::metadata(path).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
         let _ = std::fs::rename(path, path.with_extension("old.log"));
     }
@@ -290,6 +293,15 @@ fn keep_lists(model: &VecModel<ModelInfo>, rows: &mut [ModelInfo]) {
     }
 }
 
+/// The words and fonts for Linux. (The other windows get them from the panel, with everything else.)
+#[cfg(unix)]
+fn linux_looks(b: &Bridge) {
+    b.set_linux(true);
+    let font = win::ui_font();
+    b.set_font(font.into());
+    b.set_title_font(font.into());
+}
+
 /// Update a list model in place (so hover states and tooltips don't reset every second).
 fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, data: Vec<T>) {
     if model.row_count() != data.len() {
@@ -321,6 +333,9 @@ fn main() {
         COMMANDS.iter().position(|c| !c.is_empty() && *c == a)
     });
     let autostart_boot = args.iter().any(|a| a == "--autostart");
+    // opened from the app menu on Linux: that shows the panel, as the icon may not be there to click
+    #[cfg(unix)]
+    let command = command.or((!autostart_boot).then_some(3));
 
     if !win::single_instance() {
         // Already running: pass the command on (a plain second launch opens the panel).
@@ -335,12 +350,20 @@ fn main() {
     std::panic::set_hook(Box::new(|info| log(&format!("PANIC: {info}"))));
 
     let dark = win::system_dark();
+    #[cfg(windows)]
     let border = if dark { winit::platform::windows::Color::from_rgb(0x3A, 0x3A, 0x3A) } else { winit::platform::windows::Color::from_rgb(0xD6, 0xD6, 0xD6) };
-    slint::BackendSelector::new()
+    let backend = slint::BackendSelector::new();
+    #[cfg(unix)]
+    let backend = backend.with_winit_event_loop_builder(win::event_loop());
+    backend
         .backend_name("winit".into())
         .renderer_name("software".into())
         .with_winit_window_attributes_hook(move |attrs| {
+            #[cfg(unix)]
+            return win::attributes(attrs, ON_TASKBAR.get()).with_visible(false).with_active(!QUIET.get());
+            #[cfg(windows)]
             use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            #[cfg(windows)]
             attrs
                 .with_skip_taskbar(!ON_TASKBAR.get())
                 .with_undecorated_shadow(true)
@@ -366,6 +389,8 @@ fn main() {
     speedtest::recover(&test_tools(&paths, &settings));
 
     let ui = PanelWindow::new().expect("panel");
+    #[cfg(unix)]
+    linux_looks(&ui.global::<Bridge>());
     ui.global::<Theme>().set_dark(dark);
     let bars = Rc::new(VecModel::<BarInfo>::default());
     let tiles = Rc::new(VecModel::<TileInfo>::default());
@@ -393,7 +418,9 @@ fn main() {
             tray::Event::Click(x, y) => later(move |a| toggle_panel(a, Some((x, y)))),
             tray::Event::Ipc(code) => later(move |a| ipc(a, code)),
             tray::Event::ThemeChanged => later(|a| {
-                a.ui.global::<Theme>().set_dark(win::system_dark());
+                let dark = win::system_dark();
+                a.ui.global::<Theme>().set_dark(dark);
+                a.full.iter().for_each(|w| w.global::<Theme>().set_dark(dark));
             }),
             tray::Event::Refresh => later(refresh),
         },
@@ -756,6 +783,8 @@ fn start_polling(port: Arc<AtomicU16>, rx: mpsc::Receiver<()>, fast: Arc<AtomicB
                 hotspot = hotspot::Hotspot::open();
             }
             let hotspot_now = hotspot.as_ref().and_then(|h| h.read());
+            #[cfg(unix)]
+            let hotspot_now = hotspot_now.or_else(|| hotspot_on.load(Ordering::Relaxed).then(linux::sys::amd_hotspot).flatten());
             let mut sample = read_sample(port.load(Ordering::Relaxed), &mut counters, &gpu_name, vram_total, &mut started, hotspot_now);
             let mut pids = counters.as_ref().map(|c| c.engines()).unwrap_or_default();
             pids.extend(sys::SERVICE_PIDS.lock().unwrap_or_else(|e| e.into_inner()).iter());
@@ -809,6 +838,10 @@ fn read_sample(port: u16, counters: &mut Option<sys::GpuCounters>, gpu_name: &st
         g.hotspot = hotspot;
     } else if hotspot.is_some() {
         gpu = Some(sys::Gpu { hotspot, ..Default::default() });
+    }
+    #[cfg(unix)]
+    if let Some(g) = gpu.as_mut() {
+        linux::sys::complete(g);
     }
     Sample { health: Some(health), metrics, gpu, gpu_name: gpu_name.to_string(), ram: sys::ram(), mem, ..Default::default() }
 }
@@ -1172,7 +1205,7 @@ fn refresh(a: &mut App) {
     b.set_ext_folders(a.settings.ext("folders"));
     b.set_ext_hotspot(a.settings.ext("hotspot"));
     let (line, state) = tempget::view();
-    b.set_ext_cputemp(a.settings.ext("cputemp") && state == "here");
+    b.set_ext_cputemp(a.settings.ext("cputemp") && matches!(state, "here" | "builtin"));
     b.set_cputemp_line(line.into());
     b.set_cputemp_plain(tempget::plain());
     b.set_card_gb(a.sample.gpu.map(|g| g.total).unwrap_or(0.0) as f32);
@@ -2343,8 +2376,7 @@ fn push_gateway(a: &App) {
 /// a llama.cpp model is its file size on the GPU, or mostly in RAM with --cpu-moe.
 /// Strata's own name for a preset's model (what `strata connect` writes into apps' configs), from its launch config.
 fn strata_model_name(preset: &str) -> Option<String> {
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    let v = files::json(&local.join(format!(r"Strata\launch\{preset}.json")))?;
+    let v = files::json(&win::strata_data()?.join("launch").join(format!("{preset}.json")))?;
     v["model_name"].as_str().filter(|s| !s.is_empty()).map(str::to_string)
 }
 
@@ -2451,7 +2483,7 @@ fn strata_model(preset: &str) -> Option<(PathBuf, f64)> {
 
 /// The launch file Strata keeps for a preset.
 fn strata_launch(preset: &str) -> Option<Arc<serde_json::Value>> {
-    let file = PathBuf::from(std::env::var("LOCALAPPDATA").ok()?).join("Strata").join("launch").join(format!("{preset}.json"));
+    let file = win::strata_data()?.join("launch").join(format!("{preset}.json"));
     files::json(&file)
 }
 
@@ -2889,6 +2921,9 @@ fn gateway_url() -> String {
 
 /// Claude Desktop's config, and whether it already lists this tray as an MCP server.
 fn claude_config() -> PathBuf {
+    #[cfg(unix)]
+    return linux::dirs::config_home().join("Claude").join("claude_desktop_config.json");
+    #[cfg(windows)]
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Claude\claude_desktop_config.json")
 }
 
@@ -3066,7 +3101,7 @@ fn test_model(a: &App, id: &str) -> Option<speedtest::Model> {
     if Engine::of(id).ends() {
         return Own::find(id, &a.settings).map(speedtest::Model::Own);
     }
-    let launch = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(format!(r"Strata\launch\{id}.json"));
+    let launch = win::strata_data()?.join("launch").join(format!("{id}.json"));
     Some(speedtest::Model::Strata { name: id.into(), port: a.settings.strata_port, launch })
 }
 
@@ -3305,7 +3340,7 @@ fn strata_start(cmd: &std::path::Path, cfg: &std::path::Path, preset: &str, port
 
 /// The preset whose model Strata calls this.
 fn preset_of(model: &str) -> Option<String> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Strata\launch");
+    let dir = win::strata_data()?.join("launch");
     std::fs::read_dir(dir).ok()?.flatten().filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".json")?.to_string()))
         .find(|p| strata_model_name(p).as_deref() == Some(model))
 }
@@ -3439,7 +3474,7 @@ fn action(a: &mut App, name: &str) {
             resume(a);
             toast(a, "Keep offline is off: apps can start models again");
         }
-        #[cfg(feature = "self-test")]
+        #[cfg(all(feature = "self-test", windows))]
         "self-test" => self_test(a),
         // every model without a result yet
         "benchmark" => {
@@ -3476,7 +3511,7 @@ fn action(a: &mut App, name: &str) {
                 win::shell_run(&a.paths.chat, "");
                 hide_if_transient(a);
             } else {
-                toast(a, "QwkChat.exe isn't next to the tray");
+                toast(a, if cfg!(windows) { "QwkChat.exe isn't next to the tray" } else { "QwkChat isn't installed" });
             }
         }
         "opencode" => {
@@ -3596,7 +3631,11 @@ fn action(a: &mut App, name: &str) {
             }
         }
         "claude-desktop" => {
-            match claude_add_mcp(&a.paths.exe) {
+            #[cfg(unix)]
+            let exe = config::launcher(&a.paths.exe);
+            #[cfg(windows)]
+            let exe = a.paths.exe.clone();
+            match claude_add_mcp(&exe) {
                 Ok(()) => {
                     log("added the local-models MCP server to Claude Desktop's config");
                     toast(a, "Added. Restart Claude Desktop to use it.");
@@ -3805,7 +3844,7 @@ fn toggle(a: &mut App, name: &str, on: bool) {
         "slowalert" => s.slowdown_alert = on,
         "autostart" => {
             config::set_autostart(&a.paths.exe, on);
-            log(&format!("start with Windows: {on}"));
+            log(&format!("start at sign-in: {on}"));
         }
         _ => return,
     }
@@ -4231,7 +4270,7 @@ fn choose(a: &mut App, kind: &str, value: &str) {
         "basalt-dir" => {
             pick(a, |parent| win::pick_folder(parent, "Basalt's folder (with bin and serve in it)"), |a, dir| {
                 let Some(d) = basalt::folder(&dir) else {
-                    toast(a, "There's no bin\\basalt.exe in that folder");
+                    toast(a, if cfg!(windows) { "There's no bin\\basalt.exe in that folder" } else { "There's no bin/basalt in that folder" });
                     return;
                 };
                 log(&format!("Basalt is in {}", d.display()));
@@ -5063,7 +5102,12 @@ fn ipc(a: &mut App, code: usize) {
 fn hwnd_of<W: ComponentHandle>(ui: &W) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match ui.window().window_handle().window_handle().map(|h| h.as_raw()) {
+        #[cfg(windows)]
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        #[cfg(unix)]
+        Ok(RawWindowHandle::Xlib(h)) => h.window as isize,
+        #[cfg(unix)]
+        Ok(RawWindowHandle::Xcb(h)) => h.window.get() as isize,
         _ => 0,
     }
 }
@@ -5102,6 +5146,7 @@ fn show_panel(a: &mut App, anchor: Option<(i32, i32)>) {
     if a.styled == 0 {
         a.ui.window().set_position(slint::PhysicalPosition::new(-32000, -32000));
     }
+    win::before_show(hwnd_of(&a.ui) as _);
     let _ = a.ui.window().show();
     let hwnd = hwnd_of(&a.ui);
     if hwnd != 0 && a.styled != hwnd {
@@ -5110,9 +5155,29 @@ fn show_panel(a: &mut App, anchor: Option<(i32, i32)>) {
     }
     place(a);
     if hwnd != 0 {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _) };
+        win::to_front(hwnd);
     }
     stack_panel(a);
+    #[cfg(unix)]
+    if hwnd == 0 {
+        // the window is only made after this returns: then it gets its place, and all the rest of the above
+        let weak = a.ui.as_weak();
+        let _ = slint::spawn_local(async move {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.window().winit_window().await.is_ok() {
+                later(|a| {
+                    let hwnd = hwnd_of(&a.ui);
+                    if a.visible && hwnd != 0 {
+                        win::style_flyout(hwnd);
+                        a.styled = hwnd;
+                        place(a);
+                        win::to_front(hwnd);
+                        stack_panel(a);
+                    }
+                });
+            }
+        });
+    }
     let weak = a.ui.as_weak();
     slint::Timer::single_shot(Duration::from_millis(16), move || {
         if let Some(ui) = weak.upgrade() {
@@ -5201,9 +5266,7 @@ fn expand(a: &mut App) {
 }
 
 fn to_front(hwnd: isize) {
-    if hwnd != 0 {
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _) };
-    }
+    win::to_front(hwnd);
 }
 
 // ---- a folder's models, beside the model menu ----
@@ -5222,7 +5285,7 @@ fn list_in_front(a: &App) -> bool {
 /// The list has the keyboard, though it was only just opened.
 fn list_took_over(a: &App) -> bool {
     let h = a.list.as_ref().map(|w| hwnd_of(w)).unwrap_or(0);
-    h != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == h
+    h != 0 && win::front() == h
 }
 
 fn wire_list(w: &ListWindow) {
@@ -5273,7 +5336,7 @@ fn wire_list(w: &ListWindow) {
         }
         if let winit::event::WindowEvent::Focused(false) = ev {
             later(|a| {
-                let front = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize;
+                let front = win::front();
                 if a.list_on && front != hwnd_of(&a.ui) {
                     clicked_away(a);
                 }
@@ -5285,7 +5348,6 @@ fn wire_list(w: &ListWindow) {
 
 /// Show `folder`'s models beside the menu, level with its row (`y`, in the panel); "": none.
 fn show_list(a: &mut App, folder: &str, y: f32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
     if folder.is_empty() || !a.visible || a.mini {
         hide_list(a);
         return;
@@ -5331,10 +5393,31 @@ fn show_list(a: &mut App, folder: &str, y: f32) {
     }
     let h = a.list.as_ref().map(|w| hwnd_of(w)).unwrap_or(0);
     if h != 0 {
-        unsafe { ShowWindow(h as _, SW_SHOWNOACTIVATE) };
+        win::show_quietly(h);
         win::stack_panel(h as _, None);
     }
     a.list_on = true;
+    #[cfg(unix)]
+    if let Some(w) = a.list.as_ref().filter(|_| h == 0) {
+        // (made only after this returns, like the panel's)
+        let weak = w.as_weak();
+        let _ = slint::spawn_local(async move {
+            let Some(w) = weak.upgrade() else { return };
+            if w.window().winit_window().await.is_ok() {
+                later(|a| {
+                    let h = a.list.as_ref().map(|w| hwnd_of(w)).unwrap_or(0);
+                    if a.list_on && h != 0 {
+                        win::style_flyout(h);
+                        place_list(a);
+                        win::stack_panel(h, None);
+                        if list_took_over(a) {
+                            to_front(hwnd_of(&a.ui));
+                        }
+                    }
+                });
+            }
+        });
+    }
 }
 
 fn place_list(a: &mut App) {
@@ -5354,13 +5437,12 @@ fn place_list(a: &mut App) {
 }
 
 fn hide_list(a: &mut App) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
     let front = list_in_front(a);
     if !std::mem::take(&mut a.list_on) {
         return;
     }
     if let Some(w) = a.list.as_ref() {
-        unsafe { ShowWindow(hwnd_of(w) as _, SW_HIDE) };
+        win::hide(hwnd_of(w));
         w.global::<TipState>().set_shown(false);
         w.global::<Bridge>().set_renaming("".into());
     }
@@ -5371,7 +5453,7 @@ fn hide_list(a: &mut App) {
 }
 
 /// The panel's windows, tried without a mouse: a folder's list, and shrinking and growing. The log says how it went.
-#[cfg(feature = "self-test")]
+#[cfg(all(feature = "self-test", windows))]
 fn self_test(a: &mut App) {
     fn at(h: isize) -> (i32, i32, i32, i32) {
         let mut r = unsafe { std::mem::zeroed() };

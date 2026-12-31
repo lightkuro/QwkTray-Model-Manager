@@ -2,7 +2,7 @@
 //! people and for LLMs. They're also in the `docs` folder beside the app, when the installer put it there.
 
 /// The first one is the list of the others.
-const PAGES: [(&str, &str); 8] = [
+const PAGES: [(&str, &str); 9] = [
     ("README.md", include_str!("../docs/README.md")),
     ("guide.md", include_str!("../docs/guide.md")),
     ("troubleshooting.md", include_str!("../docs/troubleshooting.md")),
@@ -11,6 +11,7 @@ const PAGES: [(&str, &str); 8] = [
     ("addons.md", include_str!("../docs/addons.md")),
     ("how-it-works.md", include_str!("../docs/how-it-works.md")),
     ("building.md", include_str!("../docs/building.md")),
+    ("linux.md", include_str!("../docs/linux.md")),
 ];
 
 /// The page at an address of the gateway: `/docs`, `/docs/gateway.md` (or without `.md`), `/docs/all.md` for all in one.

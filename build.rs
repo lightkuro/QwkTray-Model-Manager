@@ -2,6 +2,9 @@ fn main() {
     slint_build::compile("ui/app.slint").expect("Slint build failed");
     mirror();
 
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return; // Linux has the icon and the name in the desktop file (linux/)
+    }
     // Exe icon, the name Task Manager shows in Startup apps, and a manifest for sharp rendering at any scale.
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app.ico")

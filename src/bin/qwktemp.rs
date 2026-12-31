@@ -8,7 +8,6 @@
 //! --install <folder>   (as administrator) sets it up from the downloaded files in <folder>
 //! --remove             (as administrator) takes it off again. PawnIO stays: other programs may use it.
 //! --service            what Windows starts
-#![windows_subsystem = "windows"]
 
 #[path = "../temp_link.rs"]
 mod temp_link;
@@ -35,7 +34,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let end = match args.first().map(String::as_str) {
         Some("--install") => args.get(1).map_or(Err(10), |d| install(Path::new(d))),
