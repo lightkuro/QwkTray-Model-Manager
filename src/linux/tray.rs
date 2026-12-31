@@ -224,18 +224,29 @@ impl Tray {
 }
 
 fn notify(title: &str, text: &str) {
+    // kept: GNOME takes an app's notifications away as soon as the connection they came over is closed
+    static DESKTOP: std::sync::Mutex<Option<zbus::blocking::Connection>> = std::sync::Mutex::new(None);
     let (title, text) = (title.to_string(), text.replace('&', "&amp;").replace('<', "&lt;"));
     // (the desktop can take its time to answer)
     std::thread::spawn(move || {
         let send = || -> zbus::Result<()> {
             let hints = std::collections::HashMap::from([("desktop-entry", zbus::zvariant::Value::from("qwktray"))]);
-            zbus::blocking::Connection::session()?.call_method(
+            let c = {
+                let mut kept = DESKTOP.lock().unwrap_or_else(|e| e.into_inner());
+                match &*kept {
+                    Some(c) => c.clone(),
+                    None => kept.insert(zbus::blocking::Connection::session()?).clone(),
+                }
+            };
+            c.call_method(
                 Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "Notify",
                 &("QwkTray", 0u32, "qwktray", title, text, Vec::<&str>::new(), hints, -1i32),
             )?;
             Ok(())
         };
         if let Err(e) = send() {
+            // (a new connection the next time)
+            *DESKTOP.lock().unwrap_or_else(|e| e.into_inner()) = None;
             crate::log(&format!("a notification couldn't be shown: {e}"));
         }
     });
