@@ -11,7 +11,7 @@ A tray app for Windows and Linux that runs AI models on your own PC and shares t
 
 ## Light on your PC
 
-QwkTray itself uses around **16 MB of memory**, with almost no CPU usage normally. It's a native app written in Rust, in a single 14 MB program. The models and the programs that run them use their own memory on top.
+QwkTray itself uses around **16 MB of memory**, with almost no CPU usage normally. It's a native app written in Rust, in a 16 MB program. The models and the programs that run them use their own memory on top.
 
 LM Studio uses [around 700 MB](https://techfuelhq.com/self-hosted/ollama-vs-lm-studio-rtx-5080-2026/) with no model loaded. QwkTray leaves more memory and performance for your models, especially on consumer setups, where resources are tight.
 
