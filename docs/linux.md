@@ -74,7 +74,7 @@ cargo build --release --bin QwkTray
 
 The same in QwkChat's repository makes `QwkChat`. Fedora calls the last two packages `alsa-lib-devel` and `fontconfig-devel`.
 
-`linux/build.sh` makes the three packages from both repositories, in `target/linux`. It also needs `dpkg-dev`, `squashfs-tools` and `curl`. A program only runs where the C library is as new as on the PC that built it, so make releases with `linux/build-in-docker.sh`, which does the same in Ubuntu 22.04.
+`linux/build.sh` makes the three packages from both repositories, in `target/linux`. It also needs `dpkg-dev`, `squashfs-tools` and `curl`. A program only runs where the C library is as new as on the PC that built it, so make releases with `linux/build-in-docker.sh`, which does the same in Ubuntu 22.04. GitHub does that by itself for releases: see [building.md](building.md#what-github-does-by-itself).
 
 `python tools/third_party_notices.py --linux` updates the license notices for the Linux programs.
 

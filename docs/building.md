@@ -137,10 +137,23 @@ The installer installs for the current user only, to `%LOCALAPPDATA%\Programs\Qw
 1. Raise `version` in `Cargo.toml`.
 2. Run `installer\build.ps1`. It also runs `installer\sign.ps1`.
 3. Attach `QwkSetup.exe`, `latest.json` and `latest.json.sig` to a GitHub release tagged `v<version>`.
+4. The Linux packages come by themselves: GitHub makes them when the release is published and adds them, which takes a while. See [below](#what-github-does-by-itself).
 
 **Settings › General › Updates** only installs what was signed with the release key. Make the key once with `installer\new-key.ps1`. It is written to `%USERPROFILE%\.qwk-release\key.pem`. Keep a copy somewhere safe and never upload it. If it is lost, publish a version with a new key, which people have to install by hand.
 
 The programs are not code-signed, so Windows SmartScreen may warn users.
+
+## What GitHub does by itself
+
+| File in `.github/workflows` | When | What |
+|---|---|---|
+| `tests.yml` | Pull requests, and changes to `dev` | Runs the tests on Windows and Linux |
+| `linux-packages.yml` | A release is published | Runs the tests, makes the Linux packages with QwkChat's `main`, and adds them to the release |
+| `linux-packages.yml` | `main` changes (not for the docs alone) | The same, for the release of the version in `Cargo.toml`: its Linux packages are replaced. Without such a release they stay on the run's page for 14 days |
+
+So `main` should only have what may reach users. A change to QwkChat alone doesn't start it: use **Run workflow** under Actions › Linux packages.
+
+The Windows installer isn't made there, because the release key stays on your PC.
 
 ## What a fork must change
 

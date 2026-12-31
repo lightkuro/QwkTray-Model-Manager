@@ -1,0 +1,96 @@
+# Makes the Linux packages (.deb, .tar.gz and AppImage, each with QwkTray and QwkChat) and puts them on the release of the
+# version in Cargo.toml. It runs by itself:
+#   - when a release is published: its packages are made and added
+#   - when main changes: the packages on that version's release are replaced, if there is one already
+# QwkChat comes from its own main branch. Its changes alone don't start this: "Run workflow" on the Actions page does.
+#
+# The Windows installer isn't made here: it's signed with a key that stays on the owner's PC (docs/building.md).
+name: Linux packages
+
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', 'installer/**', '*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one after the other, so that an older build never replaces a newer one
+concurrency:
+  group: linux-packages
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  build:
+    name: Build
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: QwkTray-Model-Manager
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/QwkChat-Multimodal
+          path: QwkChat-Multimodal
+          persist-credentials: false
+      - id: version
+        env:
+          RELEASE: ${{ github.event.release.tag_name }}
+        run: |
+          tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' QwkTray-Model-Manager/Cargo.toml | head -1)
+          if [ -n "$RELEASE" ] && [ "$RELEASE" != "$tag" ]; then
+            echo "::error::The release is $RELEASE, but Cargo.toml says $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - run: QwkTray-Model-Manager/linux/build-in-docker.sh
+      - name: Install the .deb and start both programs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ./QwkTray-Model-Manager/target/linux/*.deb
+          qwktray --probe
+          ! ldd /usr/bin/qwktray /usr/bin/qwkchat | grep 'not found'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: |
+            QwkTray-Model-Manager/target/linux/*.deb
+            QwkTray-Model-Manager/target/linux/*.tar.gz
+            QwkTray-Model-Manager/target/linux/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+
+  # (apart from the build, so that nothing that's compiled there can change a release)
+  publish:
+    name: Put on the release
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-packages
+          path: packages
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --json tagName > /dev/null; then
+            echo "There's no release $TAG yet: the packages are added when it's published." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cd packages && sha256sum * && gh release upload "$TAG" * --clobber
+          echo "The Linux packages are on $TAG." >> "$GITHUB_STEP_SUMMARY"
