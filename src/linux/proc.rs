@@ -212,13 +212,14 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\nsleep 30\ntrue\n").unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink("/bin/sleep", &link).unwrap();
+        // (sed waits for its input. Ubuntu's newer sleep only runs under its own name)
+        std::os::unix::fs::symlink("/bin/sed", &link).unwrap();
         let start = |c: &mut Command| {
             // (another test's fork can hold the script open for writing for a moment)
             (0..50).find_map(|_| c.spawn().map_err(|_| std::thread::sleep(Duration::from_millis(20))).ok()).unwrap()
         };
         let mut a = start(&mut Command::new(&script));
-        let mut b = start(Command::new(&link).arg("30"));
+        let mut b = start(Command::new(&link).arg("p").stdin(std::process::Stdio::piped()));
         std::thread::sleep(Duration::from_millis(200));
         assert!(is(a.id(), &script) && is(b.id(), &link));
         assert!(!is(a.id(), &link) && !is(b.id(), &script));
