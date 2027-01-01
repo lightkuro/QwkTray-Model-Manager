@@ -4,7 +4,7 @@ QwkTray keeps its settings, logs and add-ons beside `QwkTray.exe`. All settings 
 
 ## Files QwkTray keeps beside QwkTray.exe
 
-The installer puts the app in `%LOCALAPPDATA%\Programs\QwkTray` unless you choose another folder.
+The installer puts the app in `%LOCALAPPDATA%\Programs\QwkTray` unless you choose another folder. **Settings › General** shows the folder and opens it. (On Linux it's the folder with the settings.)
 
 | File or folder | What it is | Safe to delete (tray closed) | Private |
 |---|---|---|---|
@@ -22,7 +22,7 @@ The installer puts the app in `%LOCALAPPDATA%\Programs\QwkTray` unless you choos
 
 | Where | What it is |
 |---|---|
-| `%USERPROFILE%\QwkTray\Models` | Models from Settings › Installs. Change it under "Where downloads go" |
+| `%USERPROFILE%\QwkTray\Models` | Models from Settings › Installs. Change or open it under "Where downloads go". It's made by the first download, or when you open it there |
 | `%USERPROFILE%\QwkTray` (`Speech`, `Images`) | Speech and pictures made through the Claude tools. An older `%USERPROFILE%\QuickLoader` folder is used if it exists |
 | `%LOCALAPPDATA%\QwkTray\llama.cpp` | llama.cpp, when the tray downloaded it |
 | `%LOCALAPPDATA%\QwkTray\cpu-temperature` | Short-lived downloads while setting up the CPU temperature reading |
@@ -180,10 +180,11 @@ For example, `"options": { "answer-room": 0, "ram-reserve-mib": 4096 }`.
 | `share_lan` | bool | `false` | Share on your local network, with no password | Connections › Share on my network |
 | `tailnet_served` | list of ports | `[]` | Ports Tailscale was asked to forward. Written by the tray; don't edit | |
 | `two_lend` | bool | `true` | Lend this PC's card to the paired PC. `false`: Client Only | Multi-device › This PC |
-| `two_use` | bool | `true` | Use the paired PC. Always on for Client Only | Multi-device › Use the other PC too |
+| `two_use` | bool | `true` | Use the paired PC. `false`: Server only. Always on for Client Only | Multi-device › Server only |
 | `two_first` | `""`, `"here"` or `"turns"` | `""` | Who goes first when lending. Empty: in turn while it only serves, this PC when it uses the other one too | Multi-device › Who goes first |
 | `two_quiet_min` | number | `1` | This PC first: minutes nobody here used a model before the card is lent | Multi-device › Free after |
-| `two_send` | `"sooner"`, `"busy"` or `"always"` | `"sooner"` | With `two_use`: when a request goes there | Multi-device › Send it there |
+| `two_send` | `"sooner"`, `"busy"` or `"always"` | `"sooner"` | With `two_use`: when a request goes there | Multi-device › Use the other PC |
+| `two_keep` | bool | `false` | With `two_use`: a picture or speech that would unload a model here goes to the paired PC, if it can take it now. Also lists voice and image models only that PC has | Multi-device › Keep the loaded model |
 | `two_wait` | bool | `true` | Client Only: wait while the other PC is busy | Multi-device › When the other PC is busy |
 | `two_fallback` | bool | `false` | Client Only: run requests here while the other PC can't be reached | Multi-device › When it can't be reached |
 | `two_lan` | bool | `true` | Pair and share over the local network | Multi-device › Over the local network |

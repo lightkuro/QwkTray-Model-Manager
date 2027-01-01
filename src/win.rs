@@ -209,6 +209,11 @@ pub fn shell_open_path(p: &Path) {
     shell_open(&p.display().to_string());
 }
 
+/// Show a file in Explorer, selected in its folder.
+pub fn show_file(p: &Path) {
+    shell_run(Path::new("explorer.exe"), &format!("/select,\"{}\"", p.display()));
+}
+
 /// 2026-12-22
 pub fn today() -> String {
     let t = unsafe {

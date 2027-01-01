@@ -1,6 +1,6 @@
 [package]
 name = "qwktray"
-version = "1.1.0"
+version = "1.1.1"
 default-run = "QwkTray"
 autobins = false
 edition = "2024"

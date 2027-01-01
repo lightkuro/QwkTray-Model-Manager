@@ -153,6 +153,8 @@ struct App {
     mini_at: Option<(i32, i32)>,
     /// where the widget was when the panel opened from it: it goes back there, unless the panel was dragged meanwhile
     mini_from: Option<(i32, i32)>,
+    /// How far the window reaches past the panel at its left, for what the Models tab opened there.
+    side_shift: i32,
     /// a folder's models beside the model menu (its own window), whether it's showing, and its folder's row
     list: Option<ListWindow>,
     list_on: bool,
@@ -480,6 +482,7 @@ fn main() {
         mini: false,
         mini_at: None,
         mini_from: None,
+        side_shift: 0,
         list: None,
         list_on: false,
         list_y: 0.0,
@@ -758,7 +761,7 @@ fn wire_ui(ui: &PanelWindow) {
                     if a.visible && a.settings.movable && a.placed != Some(pos) && pos.0 > -30000 {
                         a.placed = Some(pos);
                         a.mini_from = None; // from here on the widget goes where the panel is
-                        a.settings.panel_pos = Some(pos);
+                        a.settings.panel_pos = Some((pos.0 + a.side_shift, pos.1));
                         a.settings.save(&a.paths.settings);
                         a.ui.global::<Bridge>().set_opt_has_position(true);
                     }
@@ -1179,6 +1182,10 @@ fn refresh(a: &mut App) {
     sync(&a.voice_models, voices);
     b.set_claude_mcp(claude_has_mcp());
     b.set_claude_installed(claude_config().parent().map(files::is_dir).unwrap_or(false));
+    let current = all.iter().find(|m| m.name.as_str() == a.paths.preset).cloned().unwrap_or_default();
+    if b.get_cur_info() != current {
+        b.set_cur_info(current);
+    }
     let pick = |b: &Bridge| {
         let sel = b.get_model_sel();
         match all.iter().chain(svc.iter()).find(|m| m.name == sel) {
@@ -1271,6 +1278,9 @@ fn refresh(a: &mut App) {
     sync(&a.all_models, all);
     sync(&a.services, svc);
     b.set_side_left(side_left(a));
+    if !a.ui.get_side_open() {
+        b.set_quick_left(quick_left(a));
+    }
     let cfg = format!("{:?}{}{}{}{}", a.settings.items, a.settings.bar_style, a.settings.small_style, a.settings.ext("hotspot"), a.settings.bar_split);
     if cfg != a.panel_cfg {
         panel_settings(&b, &a.settings);
@@ -1342,6 +1352,7 @@ fn refresh(a: &mut App) {
     b.set_about_preset(a.paths.preset.clone().into());
     b.set_about_server(format!("http://127.0.0.1:{port}").into());
     b.set_about_strata(a.paths.strata.display().to_string().into());
+    b.set_app_dir(a.paths.settings.parent().map(|p| p.display().to_string()).unwrap_or_default().into());
 
     // tray icon
     let icon_status = match key {
@@ -1582,6 +1593,7 @@ fn set_two(a: &App, b: &Bridge) {
     b.set_two_turns(a.settings.two_turns());
     b.set_two_quiet(a.settings.two_quiet_min as i32);
     b.set_two_send(a.settings.two_send.as_str().into());
+    b.set_two_keep(a.settings.two_keep);
     b.set_two_wait(a.settings.two_wait);
     b.set_two_fallback(a.settings.two_fallback);
     b.set_two_paused(a.settings.two_paused);
@@ -1733,6 +1745,7 @@ fn model_rows(a: &App) -> Vec<ModelInfo> {
                     ctx_costs(&mut r, model + table, &l, kv);
                 }
             }
+            r.path = strata_model(&p.name).map(|(f, _)| f.display().to_string()).unwrap_or_default().into();
             r.default_ctx = if max > 0 { max.min(STRATA_DEFAULT_CTX) as i32 } else { STRATA_DEFAULT_CTX as i32 };
             r.ctx_choices = ModelRc::new(VecModel::from(ctx_choices(max, ctx, |c| strata_cache_gb(&p.name, c))));
             r
@@ -2965,6 +2978,26 @@ fn claude_add_mcp(exe: &std::path::Path) -> Result<(), String> {
 const MENU_X: (f32, f32) = (62.0, 312.0);
 const LIST_W: f32 = 290.0;
 
+/// The panel's width, and that of what its Models tab opens beside it.
+const PANEL_W: f32 = 340.0;
+const SIDE_W: f32 = 320.0;
+
+/// What the Models tab opens is at the right of the panel, or at the left where the screen ends.
+fn quick_left(a: &App) -> bool {
+    let scale = a.ui.window().scale_factor();
+    let Some((x, y)) = a.placed else { return false };
+    let wa = win::work_area_at(x + (170.0 * scale) as i32, y + 20);
+    x + ((PANEL_W + SIDE_W) * scale) as i32 > wa.right && x - (SIDE_W * scale) as i32 >= wa.left
+}
+
+/// Where the window goes, from where the panel itself is to be (`x`), and by how much its left part sticks out.
+/// `side`: how wide what's open beside the panel is (0: nothing), and whether that's at its left.
+fn with_side(x: i32, panel: i32, side: (i32, bool), screen: (i32, i32)) -> (i32, i32) {
+    let shift = if side.1 { side.0 } else { 0 };
+    let last = (screen.1 - panel - side.0).max(screen.0);
+    ((x - shift).clamp(screen.0, last), shift)
+}
+
 /// The list opens to the right of the menu, or to the left where the screen ends.
 fn side_left(a: &App) -> bool {
     let scale = a.ui.window().scale_factor();
@@ -3621,7 +3654,7 @@ fn action(a: &mut App, name: &str) {
                 win::shell_open(&format!("{}/docs", url.trim_end_matches("/v1")));
             }
         }
-        "lost-folder" => {
+        "lost-folder" | "app-folder" => {
             if let Some(dir) = a.paths.settings.parent() {
                 win::shell_open_path(dir);
             }
@@ -3843,7 +3876,8 @@ fn toggle(a: &mut App, name: &str, on: bool) {
             a.two_failed = None;
         }
         "two-lan" => s.two_lan = on,
-        "two-use" => s.two_use = on || !s.two_lend, // (a client always does)
+        "two-use" => s.set_two_use(on),
+        "two-keep" => s.two_keep = on,
         "two-wait" => s.two_wait = on,
         "two-fallback" => s.two_fallback = on,
         "miniblur" => s.mini_on_blur = on,
@@ -3879,6 +3913,16 @@ fn choose(a: &mut App, kind: &str, value: &str) {
     }
     if let Some(what) = kind.strip_prefix("welcome-") {
         return welcome_action(a, what, value);
+    }
+    if kind == "model-folder" {
+        let Some(m) = model_rows(a).into_iter().find(|m| m.name.as_str() == value) else { return };
+        let file = PathBuf::from(if m.external { m.start_file.as_str() } else { m.path.as_str() });
+        if file.exists() {
+            win::show_file(&file);
+        } else {
+            toast(a, &format!("It isn't there any more: {}", file.display()));
+        }
+        return;
     }
     if let Some(what) = kind.strip_prefix("get-") {
         return get_ui::act(a, what, value);
@@ -4250,14 +4294,19 @@ fn choose(a: &mut App, kind: &str, value: &str) {
         "pie" => s.pie_metric = value.to_string(),
         "mempct" => s.memory_alert_pct = value.parse().unwrap_or(90),
         "model-sel" => {
-            each_bridge(a, |b| { b.set_model_sel(value.into()); b.set_naming("".into()); });
+            // (the panel has a selection of its own)
+            if let Some(w) = &a.full {
+                w.global::<Bridge>().set_model_sel(value.into());
+            }
+            each_bridge(a, |b| b.set_naming("".into()));
             refresh(a);
             return;
         }
-        // a model clicked in the quick settings: its page in the full window
-        "model-open" => {
-            open_full(a, Some("models"));
-            each_bridge(a, |b| b.set_model_sel(value.into()));
+        // a model clicked in the quick settings: its page in the panel
+        "quick-sel" => {
+            let b = a.ui.global::<Bridge>();
+            b.set_model_sel(value.into());
+            b.set_naming("".into());
             refresh(a);
             return;
         }
@@ -5142,6 +5191,8 @@ fn show_panel(a: &mut App, anchor: Option<(i32, i32)>) {
     load_presets(a, false);
     let b = a.ui.global::<Bridge>();
     b.set_view("main".into());
+    b.set_qpage("".into());
+    b.set_model_sel("".into());
     b.set_menu_open(false);
     b.set_models_open(false);
     b.set_toast("".into());
@@ -5214,14 +5265,21 @@ fn place(a: &mut App) {
         a.settings.panel_pos = Some(at);
         a.settings.save(&a.paths.settings);
     }
+    // (what's open beside the panel comes on top of the panel's own width)
+    let panel = (PANEL_W * w.scale_factor()).round() as i32;
+    let side = if a.ui.get_side_open() { (pw - panel).max(0) } else { 0 };
+    let own = pw - side;
     let (x, y) = match a.settings.panel_pos.filter(|_| a.settings.movable) {
         Some((x, y)) => {
             // kept on screen if the monitor setup changed or the panel grew
-            let wa = win::work_area_at(x + pw / 2, y + 20);
-            (x.clamp(wa.left, (wa.right - pw).max(wa.left)), y.clamp(wa.top, (wa.bottom - ph).max(wa.top)))
+            let wa = win::work_area_at(x + own / 2, y + 20);
+            (x.clamp(wa.left, (wa.right - own).max(wa.left)), y.clamp(wa.top, (wa.bottom - ph).max(wa.top)))
         }
-        None => win::flyout_position(a.anchor.0, a.anchor.1, pw, ph, w.scale_factor()),
+        None => win::flyout_position(a.anchor.0, a.anchor.1, own, ph, w.scale_factor()),
     };
+    let wa = win::work_area_at(x + own / 2, y + 20);
+    let (x, shift) = with_side(x, own, (side, side > 0 && a.ui.global::<Bridge>().get_quick_left()), (wa.left, wa.right));
+    a.side_shift = shift;
     a.placed = Some((x, y));
     w.set_position(slint::PhysicalPosition::new(x, y));
 }
@@ -5251,12 +5309,13 @@ fn shrink(a: &mut App) {
     }
     hide_list(a);
     let pos = a.ui.window().position();
-    a.mini_at = Some(a.mini_from.take().unwrap_or((pos.x, pos.y)));
+    a.mini_at = Some(a.mini_from.take().unwrap_or((pos.x + a.side_shift, pos.y)));
     a.mini = true;
     let b = a.ui.global::<Bridge>();
     b.set_menu_open(false);
     b.set_models_open(false);
     b.set_model_sel("".into());
+    b.set_qpage("".into());
     a.ui.global::<TipState>().set_shown(false);
     refresh(a); // the window shrinks; Resized places it
 }
@@ -5709,9 +5768,6 @@ mod snapshot {
     fn click_test(ui: &PanelWindow, window: &Rc<MinimalSoftwareWindow>, now: &Rc<Cell<Duration>>) {
         use slint::platform::{PointerEventButton, WindowEvent};
         let b = ui.global::<Bridge>();
-        // (the clicks below aim at the context list, which the voice and image models would push down)
-        let services = b.get_ext_services();
-        b.set_ext_services(false);
         let picked: Rc<std::cell::RefCell<Vec<String>>> = Rc::default();
         let p2 = picked.clone();
         b.on_choose(move |k, v| p2.borrow_mut().push(format!("{k} {v}")));
@@ -5722,16 +5778,46 @@ mod snapshot {
             }
         };
         let pos = |x: f32, y: f32| slint::LogicalPosition::new(x, y);
+        // the first model's row on the page with every model's context
+        const CTX_Y: f32 = 111.0;
+        const CTX_X: f32 = 340.0 + 234.0 - 20.0;
+        // the side's back and close buttons
+        const SIDE_BACK: f32 = 340.0 + 28.0;
+        const SIDE_CLOSE: f32 = 340.0 + 320.0 - 30.0;
+        // on the tab: Change…, and the row to its other settings
+        const SWITCH_Y: f32 = 146.0;
+        const OWN_Y: f32 = 230.0;
+        let click = |x: f32, y: f32| {
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(x, y) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(x, y), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(x, y), button: PointerEventButton::Left });
+            tick(300);
+        };
+        let say = |ok: bool, what: &str| println!("click-test: {} {what}", if ok { "ok    " } else { "FAIL  " });
+        // another model: Change…, then the second one of the list; it's picked, and the tab is back
+        click(285.0, SWITCH_Y);
+        let open = b.get_qpage() == "switch" && ui.get_side_open();
+        click(340.0 + 120.0, 54.0 + 4.0 + 42.0 * 1.5);
+        say(open && !ui.get_side_open() && *picked.borrow() == ["model qwen4-35b-q4"], &format!("the model in use can be changed beside the panel: {}", picked.borrow().join(", ")));
+        // the model's other settings open there too; the same row closes them, and so does the ×
+        click(120.0, OWN_Y);
+        let own = b.get_qpage() == "model" && picked.borrow().last().is_some_and(|p| p == &format!("quick-sel {PRESET}"));
+        click(120.0, OWN_Y);
+        let shut = !ui.get_side_open();
+        click(120.0, OWN_Y);
+        let again = ui.get_side_open();
+        click(SIDE_CLOSE, 30.0);
+        say(own && shut && again && !ui.get_side_open() && b.get_view() == "settings", "a model's settings open and close beside the panel");
         let click_with_refresh = |keep: bool| -> bool {
             picked.borrow_mut().clear();
             let rows = b.get_models();
             let models = rows.as_any().downcast_ref::<VecModel<ModelInfo>>().expect("a VecModel");
             // exactly as the control: open, then press and release on 16K, with a refresh between the two
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(234.0, 353.0) });
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(234.0, 353.0), button: PointerEventButton::Left });
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(234.0, 353.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(CTX_X, CTX_Y) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(CTX_X, CTX_Y), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(CTX_X, CTX_Y), button: PointerEventButton::Left });
             tick(100);
-            let at = pos(200.0, Y16.with(|y| y.get()));
+            let at = pos(CTX_X - 34.0, Y16.with(|y| y.get()));
             window.dispatch_event(WindowEvent::PointerMoved { position: at });
             window.dispatch_event(WindowEvent::PointerPressed { position: at, button: PointerEventButton::Left });
             let old = models.row_data(0).unwrap();
@@ -5753,40 +5839,48 @@ mod snapshot {
             tick(100);
             ok
         };
-        // a model's name opens its settings (to the left of the first dropdown)
-        picked.borrow_mut().clear();
-        window.dispatch_event(WindowEvent::PointerMoved { position: pos(70.0, 353.0) });
-        window.dispatch_event(WindowEvent::PointerPressed { position: pos(70.0, 353.0), button: PointerEventButton::Left });
-        window.dispatch_event(WindowEvent::PointerReleased { position: pos(70.0, 353.0), button: PointerEventButton::Left });
-        tick(100);
-        println!("click-test: {} a model's name opens its settings", if picked.borrow().iter().any(|p| p.starts_with("model-open ")) { "ok    " } else { "FAIL  " });
-        // direct: open Thinking, then click "Off" (about (236, 207) logical) with different timings
+        // direct: open Thinking, then click "Off" with different timings
         for (label, gap) in [("no gap", 0u64), ("40 ms gap", 40), ("400 ms gap", 400)] {
             picked.borrow_mut().clear();
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(244.0, 228.0) });
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(244.0, 228.0), button: PointerEventButton::Left });
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(244.0, 228.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(244.0, 396.0) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(244.0, 396.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(244.0, 396.0), button: PointerEventButton::Left });
             tick(300);
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(236.0, 291.0) });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(236.0, 459.0) });
             tick(100);
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(236.0, 291.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(236.0, 459.0), button: PointerEventButton::Left });
             if gap > 0 { tick(gap); }
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(236.0, 291.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(236.0, 459.0), button: PointerEventButton::Left });
             tick(300);
             println!("click-test: {} Thinking › Off, {label}", if picked.borrow().iter().any(|p| p == "thinking off") { "ok    " } else { "FAIL  " });
             window.dispatch_event(WindowEvent::PointerPressed { position: pos(5.0, 5.0), button: PointerEventButton::Left });
             window.dispatch_event(WindowEvent::PointerReleased { position: pos(5.0, 5.0), button: PointerEventButton::Left });
             tick(300);
         }
+        // (a real window gets wider with what opens beside it; this one has to be told, or its lists drop down elsewhere)
+        let size = window.size();
+        window.set_size(slint::LogicalSize::new(PANEL_W + SIDE_W, ui.get_preferred_h()));
+        b.set_qpage("contexts".into());
+        tick(300);
+        // a model's name opens its settings (to the left of the first dropdown)
+        picked.borrow_mut().clear();
+        window.dispatch_event(WindowEvent::PointerMoved { position: pos(410.0, CTX_Y) });
+        window.dispatch_event(WindowEvent::PointerPressed { position: pos(410.0, CTX_Y), button: PointerEventButton::Left });
+        window.dispatch_event(WindowEvent::PointerReleased { position: pos(410.0, CTX_Y), button: PointerEventButton::Left });
+        tick(100);
+        let there = b.get_qpage() == "model" && b.get_qback() == "contexts";
+        click(SIDE_BACK, 30.0);
+        say(there && b.get_qpage() == "contexts", "Back from a model leads to the list it was opened from");
+        println!("click-test: {} a model's name opens its settings", if picked.borrow().iter().any(|p| p.starts_with("quick-sel ")) { "ok    " } else { "FAIL  " });
         // control: where are the choices? open, then click down the popup with no refresh until one is picked
         let mut found = None;
         for y in (60..520).step_by(8) {
             picked.borrow_mut().clear();
-            window.dispatch_event(WindowEvent::PointerMoved { position: pos(234.0, 353.0) });
-            window.dispatch_event(WindowEvent::PointerPressed { position: pos(234.0, 353.0), button: PointerEventButton::Left });
-            window.dispatch_event(WindowEvent::PointerReleased { position: pos(234.0, 353.0), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerMoved { position: pos(CTX_X, CTX_Y) });
+            window.dispatch_event(WindowEvent::PointerPressed { position: pos(CTX_X, CTX_Y), button: PointerEventButton::Left });
+            window.dispatch_event(WindowEvent::PointerReleased { position: pos(CTX_X, CTX_Y), button: PointerEventButton::Left });
             tick(100);
-            let at = pos(200.0, y as f32);
+            let at = pos(CTX_X - 34.0, y as f32);
             window.dispatch_event(WindowEvent::PointerMoved { position: at });
             window.dispatch_event(WindowEvent::PointerPressed { position: at, button: PointerEventButton::Left });
             window.dispatch_event(WindowEvent::PointerReleased { position: at, button: PointerEventButton::Left });
@@ -5820,6 +5914,8 @@ mod snapshot {
         println!("click-test: {} picking 16K with a new list mid-click (the old way: expected to fail)", if before { "picked" } else { "lost  " });
         println!("click-test: {} picking 16K with the list kept (the fix)", if after { "ok    " } else { "FAIL  " });
         b.on_choose(|_, _| {});
+        b.set_qpage("".into());
+        window.set_size(size);
         // the settings view's title drags the panel; its buttons don't
         let drags: Rc<Cell<u32>> = Rc::default();
         let d2 = drags.clone();
@@ -5841,7 +5937,6 @@ mod snapshot {
         b.set_opt_movable(was);
         b.set_view("main".into());
         tick(300);
-        b.set_ext_services(services);
     }
 
     /// Render the window as it is now to a PNG.
@@ -6018,6 +6113,7 @@ mod snapshot {
         b.set_about_preset(PRESET.into());
         b.set_about_server("http://127.0.0.1:8080".into());
         b.set_about_strata(r"C:\Users\you\AppData\Local\Strata\terminal\current\bin\strata.cmd".into());
+        b.set_app_dir(r"C:\Users\you\AppData\Local\Programs\QwkTray".into());
         b.set_preview_color(icons::preview(icons::Style::Color, "ready", 0.95));
         b.set_preview_pie(icons::preview(icons::Style::Pie, "ready", 0.62));
         // readings: the example (ready), the same under strain (slow), and Qwen off (down)
@@ -6187,6 +6283,15 @@ mod snapshot {
             ("ready", "settings", "", false, "q-start"),
             ("ready", "settings", "", false, "q-models"),
             ("ready", "settings", "", false, "q-models-edit"),
+            ("ready", "settings", "", true, "q-models-light"),
+            ("ready", "settings", "", false, "q-models-switch"),
+            ("ready", "settings", "", false, "q-models-default"),
+            ("ready", "settings", "", false, "q-models-services"),
+            ("ready", "settings", "", false, "q-models-contexts"),
+            ("ready", "settings", "", false, "q-models-model"),
+            ("ready", "settings", "", false, "q-models-none"),
+            ("ready", "settings", "", false, "q-models-set"),
+            ("ready", "settings", "", true, "q-models-left"),
             ("ready", "settings", "", false, "q-look"),
             ("ready", "settings", "", true, "q-alerts"),
             ("ready", "full", "models", false, "ssel"),
@@ -6428,8 +6533,8 @@ mod snapshot {
             b.set_opt_mcp_images("image".into());
             b.set_opt_hold(5);
             b.set_opt_default_back(5);
-            b.set_default_name(if *data == "default" { "Qwen4 35B".into() } else { "".into() });
-            b.set_default_id(if *data == "default" { PRESET.into() } else { "".into() });
+            b.set_default_name(if matches!(*data, "default" | "q-models-set") { "Qwen4 35B".into() } else { "".into() });
+            b.set_default_id(if matches!(*data, "default" | "q-models-set") { PRESET.into() } else { "".into() });
             b.set_default_standby(true);
             b.set_opt_default_rest("standby".into());
             b.set_opt_model_sort_key(if *data == "default" { "size".into() } else { "".into() });
@@ -6574,7 +6679,21 @@ mod snapshot {
             let mini_snap = *view == "mini";
             b.set_tab((*tab).into());
             b.set_qtab(data.strip_prefix("q-").map(|t| t.split('-').next().unwrap_or(t)).unwrap_or("start").into());
-            b.set_ctx_edit(if *data == "q-models-edit" { "qwen4-35b-q4".into() } else { "".into() });
+            let page = data.strip_prefix("q-models-").filter(|p| ["switch", "default", "services", "contexts", "model"].contains(p)).unwrap_or(if *data == "q-models-left" { "services" } else { "" });
+            b.set_quick_left(*data == "q-models-left");
+            b.set_qpage(page.into());
+            b.set_qback("".into());
+            if page == "model" {
+                b.set_model_sel("llama:qwen4-q4km".into());
+                b.set_sel_info(ModelInfo { layers: 41, moe_layers: 30, moe_suggest: 28, ..all[2].clone() });
+            }
+            b.set_cur_info(if *data == "q-models-none" { ModelInfo::default() } else { ModelInfo { restart: *data == "q-models", ..all[0].clone() } });
+            // a long list: the panel stops growing, and scrolls
+            if matches!(page, "switch" | "contexts") {
+                let many = (0..18).map(|i| mi(&format!("llama:m{i}"), &format!("Model {i} with a name of its own"), "llama.cpp", false, true, 32768));
+                b.set_models(ModelRc::new(VecModel::from(all.iter().filter(|m| !m.hidden).cloned().chain(many).collect::<Vec<_>>())));
+            }
+            b.set_ctx_edit(if *data == "q-models-edit" { PRESET.into() } else { "".into() });
             b.set_ctx_restart(*data == "q-models");
             b.set_opt_icon_style(if *tab == "icon" && *light { "pie".into() } else { "color".into() });
             b.set_menu_open(*view == "menu");
@@ -6724,6 +6843,16 @@ mod snapshot {
                 window.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 3000.0 });
                 window.dispatch_event(WindowEvent::PointerExited);
             }
+            if *data == "q-models-switch" {
+                // the list goes to its end while the top stays
+                let position = slint::LogicalPosition::new(500.0, 400.0);
+                window.dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -3000.0 });
+                now.set(now.get() + Duration::from_millis(700));
+                slint::platform::update_timers_and_animations();
+                picture(&window, &dir.join("quick-switch-end.png"));
+                window.dispatch_event(slint::platform::WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 3000.0 });
+                window.dispatch_event(slint::platform::WindowEvent::PointerExited);
+            }
             if *data == "q-models" {
                 click_test(&ui, &window, &now);
             }
@@ -6766,6 +6895,17 @@ mod tests {
         let mut changed = vec![ModelInfo { name: "llama:x".into(), ctx_choices: ModelRc::new(VecModel::from(ctx_choices(131072, 32768, |_| None))), ..Default::default() }];
         keep_lists(&model, &mut changed);
         assert!(model.row_data(0).as_ref() != Some(&changed[0]));
+    }
+
+    #[test]
+    fn what_opens_beside_the_panel_leaves_the_panel_where_it_is() {
+        // a screen from 60 to 2560, a panel 425 wide, 400 beside it
+        let at = |x, side| with_side(x, 425, side, (60, 2560));
+        assert_eq!(at(75, (0, false)), (75, 0), "nothing open");
+        assert_eq!(at(75, (400, false)), (75, 0), "at its right: the window only gets wider");
+        assert_eq!(at(2120, (400, true)), (1720, 400), "at its left: the window starts that much sooner");
+        assert_eq!(at(2000, (400, false)), (1735, 0), "no room at the right and none asked for at the left: moved in");
+        assert_eq!(at(100, (400, true)).0, 60, "never past the screen's edge");
     }
 
     #[test]

@@ -10,7 +10,8 @@
 //! - A server lends its card. With "this PC first" only when nothing on it needs the card: no app or user in the last
 //!   minutes, nobody waiting, no full-screen program, no other program filling the card. Else the other PC's requests
 //!   take turns with those of the apps on it. Its owner can pause that at once, which frees the card.
-//! - A server can use the other PC too (`two_use`): when that's sooner, when it's busy itself, or whenever it can.
+//! - A server can use the other PC too (`two_use`): when that's sooner, when it's busy itself, or whenever it can. With
+//!   `two_keep` a picture or speech also goes there when making it here would unload a model.
 //! - A client runs nothing itself: every request goes to the other PC and waits there for its turn, and no model is
 //!   loaded here by itself. When the other PC can't be reached, or hasn't got the model, the app is told so. (Loading a
 //!   model by hand, in the tray, still works.)
@@ -1047,8 +1048,9 @@ impl Hub {
         Some(lock(&self.two.there).clone())
     }
 
-    /// Should this request run on the other PC? `id`: the model here; `part`: an image model's workflow or own model.
-    fn pick(&self, req: &Request, id: &str, part: Option<&str>, ask: &Ask, load: usize) -> Option<Pick> {
+    /// Should this request run on the other PC? `id`: the model here; `part`: an image model's workflow or own model;
+    /// `voice`: the one it asks for, if it's speech.
+    fn pick(&self, voice: &dyn Fn() -> Option<String>, id: &str, part: Option<&str>, ask: &Ask, load: usize) -> Option<Pick> {
         if is_guest(&ask.app) {
             return None; // it's from there
         }
@@ -1065,9 +1067,9 @@ impl Hub {
         let senses = if self.is_text(id) { self.info(id).map(|i| (i["vision"] == true, i["audio"] == true)).unwrap_or_default() } else { (false, false) };
         let m = twin(&there.models, &key, ctx, senses, id).filter(|m| m.can)?;
         // a voice saved only here
-        if let Some(v) = req.json()["voice"].as_str().filter(|_| m.kind == "voice") {
+        if let Some(v) = Some(()).filter(|_| m.kind == "voice").and_then(|_| voice()) {
             let here = self.service(id).map(|s| services::voices(&s)).unwrap_or_default();
-            if here.iter().any(|h| h.0 == v) && !m.voices.iter().any(|t| t == v) {
+            if here.iter().any(|h| h.0 == v) && !m.voices.iter().any(|t| *t == v) {
                 return None;
             }
         }
@@ -1075,7 +1077,9 @@ impl Hub {
         let leased = lock(&self.leases).values().any(|(m, _, a)| m == id && *a == ask.app) || lock(&self.sessions).values().any(|s| s.app == ask.app);
         let units = self.units_from(true);
         let here = self.side(&units, id, &ask.app, est);
-        if leased && here.is_ok() {
+        // (not when that would cost a model that's loaded here, if the user wants those kept)
+        let keep = self.keeps() && !self.is_text(id) && here.as_ref().is_ok_and(|h| h.evicts > 0);
+        if leased && here.is_ok() && !keep {
             return None;
         }
         let mut side = m.side.clone();
@@ -1085,6 +1089,7 @@ impl Hub {
         let net = far * 3.0 + load as f64 / if there.at.is_some_and(|a| over_tailscale(a.ip())) { 1.5e6 } else { 20e6 };
         let sooner = match (&here, lock(&self.settings).two_send.as_str()) {
             (Err(_), _) => true, // it can't run here at all now
+            _ if keep => true,
             (_, "always") => true,
             (Ok(h), "busy") => h.busy || h.wait_s > 0.0,
             (Ok(h), _) => better(seconds(h, last == Some(true), 0.0), seconds(&side, last == Some(false), net)),
@@ -1092,19 +1097,25 @@ impl Hub {
         sooner.then(|| Pick { id: m.id.clone(), label: m.name.clone(), pc: self.two.peer_name() })
     }
 
-    /// A model only the other PC has, by its id or name there.
+    /// The user wants the models loaded here kept: a picture or speech that would unload one is made on the other PC.
+    fn keeps(&self) -> bool {
+        let s = lock(&self.settings);
+        s.two_keep && s.two_use && s.two_lend
+    }
+
+    /// A model only the other PC has, by its id or name there (a voice or image model: by its id).
     pub(super) fn only_there(&self, name: Option<&str>, kind: &str, ask: &Ask) -> Option<(Pick, Result<(), String>)> {
         let n = name?.trim().to_ascii_lowercase();
         if n.is_empty() || is_guest(&ask.app) || self.resolve_known(&n).is_some() {
             return None;
         }
-        let m = self.more().into_iter().find(|m| m.kind == kind && [&m.id, &m.name, &listed(&m.name, &self.two.peer_name())].iter().any(|x| x.to_ascii_lowercase() == n))?;
+        let m = self.more().into_iter().find(|m| m.kind == kind && (m.id.to_ascii_lowercase() == n || (kind == "text" && [&m.name, &listed(&m.name, &self.two.peer_name())].iter().any(|x| x.to_ascii_lowercase() == n))))?;
         let pc = self.two.peer_name();
         let can = if m.can { Ok(()) } else { Err(format!("{} is on {pc}, and {}", m.name, m.why)) };
         Some((Pick { id: m.id, label: m.name, pc }, can))
     }
 
-    /// The models that are only on the other PC.
+    /// The models that are only on the other PC: chat models, and with `two_keep` voice and image models too.
     fn more(&self) -> Vec<Theirs> {
         let Some(t) = self.there() else { return vec![] };
         let ids: Vec<String> = {
@@ -1113,7 +1124,97 @@ impl Hub {
         };
         let keys: Vec<String> = ids.iter().filter_map(|id| self.key_of(id)).collect();
         // (voices and pictures: only by the same name here, else apps would get voices they never saw)
-        t.models.into_iter().filter(|m| m.kind == "text" && !keys.contains(&m.key) && !ids.iter().any(|i| i.eq_ignore_ascii_case(&m.id))).collect()
+        let (texts, others): (Vec<Theirs>, Vec<Theirs>) = t.models.into_iter().partition(|m| m.kind == "text");
+        let mut out: Vec<Theirs> = texts.into_iter().filter(|m| !keys.contains(&m.key) && !ids.iter().any(|i| i.eq_ignore_ascii_case(&m.id))).collect();
+        if self.keeps() {
+            out.extend(self.not_here(others));
+        }
+        out
+    }
+
+    /// Of the other PC's voice, speech-to-text and image models, those this PC hasn't got.
+    fn not_here(&self, theirs: Vec<Theirs>) -> Vec<Theirs> {
+        let services = self.services();
+        let mut keys: Vec<String> = services.iter().filter_map(|s| self.key_of(&s.id)).collect();
+        let mut ids: Vec<String> = services.iter().map(|s| s.id.to_ascii_lowercase()).collect();
+        // an image app whose models aren't known (it isn't running): any of them may be here
+        let mut unknown: Vec<String> = vec![];
+        for s in services.iter().filter(|s| s.kind == "image") {
+            if s.backend == "comfy" {
+                for (name, key, _) in self.workflow_keys() {
+                    ids.push(format!("{}:{name}", s.id).to_ascii_lowercase());
+                    keys.push(key);
+                }
+            } else {
+                match lock(&self.app_models).get(&s.id) {
+                    Some((_, m)) => keys.extend(m.iter().map(|m| format!("{}|{}", s.backend, m.to_ascii_lowercase()))),
+                    None => unknown.push(s.backend.clone()),
+                }
+            }
+        }
+        theirs
+            .into_iter()
+            .filter(|m| !keys.contains(&m.key) && !ids.contains(&m.id.to_ascii_lowercase()) && !unknown.contains(&m.backend))
+            .map(|mut m| {
+                // "comfyui:quick" is called quick there, not ComfyUI
+                if let Some((_, w)) = m.id.split_once(':').filter(|_| m.kind == "image") {
+                    m.name = w.into();
+                }
+                m
+            })
+            .collect()
+    }
+
+    /// The voice models only there, for GET /v1/audio/voices (`want`: just that one).
+    pub(super) fn more_voices(&self, want: Option<&str>) -> (Vec<Value>, Vec<Value>) {
+        let pc = self.two.peer_name();
+        let (mut voices, mut models) = (vec![], vec![]);
+        if self.keeps() {
+            for m in self.more().into_iter().filter(|m| m.kind == "voice" && want.is_none_or(|w| w.eq_ignore_ascii_case(&m.id))) {
+                models.push(json!({ "id": m.id, "name": listed(&m.name, &pc), "voices": m.voices.len(), "default": false, "on": pc }));
+                voices.extend(m.voices.iter().map(|v| json!({ "id": v, "name": v, "model": m.id, "description": "", "on": pc })));
+            }
+        }
+        (voices, models)
+    }
+
+    /// `also_on` in GET /v1/models, with `two_keep`: using this voice or image model here would unload another one, and the
+    /// other PC (this one's name) would take it now. ComfyUI: with the default workflow.
+    pub(super) fn also_on(&self, id: &str) -> Option<String> {
+        if !self.keeps() {
+            return None;
+        }
+        let s = self.service(id)?;
+        let part = (s.backend == "comfy").then(|| lock(&self.settings).comfy_workflow.clone());
+        let ask = Ask::from("");
+        let est = part.as_deref().and_then(|p| self.workflow_est(id, Some(p)));
+        let unloads = self.side(&self.units_from(true), id, "", est).is_ok_and(|h| h.evicts > 0);
+        self.pick(&|| None, id, part.as_deref(), &ask, 0).filter(|_| unloads).map(|p| p.pc)
+    }
+
+    /// GET /x/plan with `two_keep`: the model's id and the answer, when a picture or speech would be made on the other PC
+    /// now, or could only be made there. None: what this PC would do counts.
+    pub(super) fn plan_there(&self, name: &str, voice: Option<String>, ask: &Ask) -> Option<(String, Value)> {
+        if !self.keeps() {
+            return None;
+        }
+        let answer = |id: &str, pc: &str, at: &str, can: Result<(), String>| {
+            let m = self.there().unwrap_or_default().models.into_iter().find(|m| m.id == at).unwrap_or_default();
+            let mut v = json!({ "model": id, "loaded": m.loaded, "can_load": can.is_ok(), "would_unload": [], "waits_for": [], "waits_at_most_s": 0,
+                                "needs_vram_gb": m.vram, "needs_ram_gb": m.ram, "on": pc });
+            if let Err(why) = can {
+                v["reason"] = json!(why);
+            }
+            (id.to_string(), v)
+        };
+        if let Some((p, can)) = ["voice", "hearing", "image"].iter().find_map(|k| self.only_there(Some(name), k, ask)) {
+            return Some(answer(&p.id, &p.pc, &p.id, can));
+        }
+        let (base, part) = name.split_once(':').filter(|(b, _)| self.service(b).is_some()).map(|(b, w)| (b, Some(w.to_string()))).unwrap_or((name, None));
+        let s = self.service(&self.resolve_known(base)?)?;
+        let part = part.or_else(|| (s.backend == "comfy").then(|| lock(&self.settings).comfy_workflow.clone()));
+        let p = self.pick(&|| voice.clone(), &s.id, part.as_deref().filter(|_| s.kind == "image"), ask, 0)?;
+        Some(answer(&s.id, &p.pc, &p.id, Ok(())))
     }
 
     /// Those, for GET /v1/models.
@@ -1131,7 +1232,8 @@ impl Hub {
     pub(super) fn more_info(&self, name: &str) -> Option<Value> {
         let n = name.trim().to_ascii_lowercase();
         let m = self.more().into_iter().find(|m| m.id.to_ascii_lowercase() == n)?;
-        let mut v = m.info;
+        // (only chat models have more to say)
+        let mut v = if m.kind == "text" { m.info } else { json!({ "id": m.id, "name": m.name, "kind": m.kind, "backend": m.backend, "loaded": m.loaded }) };
         if let Some(o) = v.as_object_mut() {
             o.insert("on".into(), json!(self.two.peer_name()));
             o.insert("current".into(), json!(false));
@@ -1144,6 +1246,11 @@ impl Hub {
         l.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(600));
         l.insert((app.into(), id.into()), (there, Instant::now()));
     }
+}
+
+/// The voice a request for speech names.
+fn voice_of(req: &Request) -> Option<String> {
+    req.json()["voice"].as_str().map(str::to_string)
 }
 
 fn listed(name: &str, pc: &str) -> String {
@@ -1221,7 +1328,7 @@ fn go<'a>(hub: &'a Hub, p: &Pick, path: &str, id: &str, ask: &Ask, alive: &dyn F
 
 /// For chat, speech and the like: run it on the other PC if that's better. Some: answered (status, what the log says).
 pub(super) fn try_there(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, id: &str, ask: &Ask) -> Option<(u16, String)> {
-    let Some(p) = hub.pick(req, id, None, ask, req.body.len()) else {
+    let Some(p) = hub.pick(&|| voice_of(req), id, None, ask, req.body.len()) else {
         if hub.two_on() {
             hub.went(&ask.app, id, false);
         }
@@ -1458,7 +1565,7 @@ pub(super) fn embeddings(hub: &Arc<Hub>, name: &str, input: &Value, ask: &Ask, a
 
 /// For Ollama's calls, which the tray translates itself: the connection, and the model's id there.
 pub(super) fn connection<'a>(hub: &'a Arc<Hub>, req: &Request, path: &str, id: &str, ask: &Ask, alive: &dyn Fn() -> bool) -> Option<(TcpStream, String, String, Away<'a>)> {
-    let p = hub.pick(req, id, None, ask, req.body.len())?;
+    let p = hub.pick(&|| voice_of(req), id, None, ask, req.body.len())?;
     let (s, away) = go(hub, &p, path, id, ask, alive).ok()?;
     Some((s, p.id, p.pc, away))
 }
@@ -1480,6 +1587,16 @@ pub(super) fn picture(hub: &Arc<Hub>, req: &Request, s: Option<&Service>, body: 
             Ok(x) => x,
             Err(e) => return Some(Err(e)),
         }
+    } else if let Some((p, can)) = hub.only_there(body["model"].as_str(), "image", ask) {
+        // only there: there's no "make it here"
+        if let Err(why) = can {
+            return Some(Err((503, why)));
+        }
+        match go(hub, &p, path, &p.id, ask, alive) {
+            Ok((c, a)) => (c, a, p),
+            Err(No::Gone) => return Some(Err((499, "cancelled".into()))),
+            Err(No::Refused(why) | No::Later(why)) => return Some(Err((503, format!("{} is on {}, and {why}", p.label, p.pc)))),
+        }
     } else {
         let s = s?;
         let part = if s.backend == "comfy" {
@@ -1490,7 +1607,7 @@ pub(super) fn picture(hub: &Arc<Hub>, req: &Request, s: Option<&Service>, body: 
         } else {
             named?
         };
-        let p = hub.pick(req, &s.id, Some(&part), ask, req.body.len())?;
+        let p = hub.pick(&|| None, &s.id, Some(&part), ask, req.body.len())?;
         match go(hub, &p, path, &s.id, ask, alive) {
             Ok((c, a)) => (c, a, p),
             Err(No::Gone) => return Some(Err((499, "cancelled".into()))),
@@ -1625,7 +1742,7 @@ impl Hub {
                 (v.shared, v.more) = (t.shared, t.more);
                 let s = lock(&self.settings);
                 let nothing = match (s.two_lend, s.two_use, t.lends, t.uses) {
-                    (_, false, _, Some(false)) => "Nothing is shared: both PCs only serve. Turn on “Use the other PC too”, or set one to Client Only.",
+                    (_, false, _, Some(false)) => "Nothing is shared: both PCs are set to Server only. Turn that off on one, or set one to Client Only.",
                     (false, _, Some(false), _) => "Nothing is shared: both PCs are set to Client Only. Set one to Default.",
                     _ => "",
                 };
@@ -1874,8 +1991,105 @@ mod tests {
         lock(&a.settings).set_two_mode("server");
         lock(&b.settings).set_two_mode("server");
         ask_status(&a, false);
-        assert!(a.two_view().error.contains("only serve"));
+        assert!(a.two_view().error.contains("both PCs are set to Server only"));
         let _ = a_at;
+    }
+
+    /// A voice model on `port`; its server counts as up, with nothing loaded.
+    fn with_voice(hub: &Hub, id: &str, port: u16) {
+        let mut s = lock(&hub.settings);
+        s.set_ext("services", true);
+        s.services = vec![Service { id: id.into(), kind: "voice".into(), backend: "breeze".into(), external: true, port, vram_gb: 8.0, ram_gb: 1.0, large: true, ..Default::default() }];
+    }
+
+    fn get(hub: &Hub, path: &str) -> (u16, Value) {
+        let (code, out) = fetch(hub.port(), "GET", path, None, Duration::from_secs(20)).unwrap();
+        (code, serde_json::from_slice(&out).unwrap_or(Value::Null))
+    }
+
+    fn speak(hub: &Hub, model: &str) -> (u16, String) {
+        let b = json!({ "model": model, "input": "hello" }).to_string();
+        let (code, out) = fetch(hub.port(), "POST", "/v1/audio/speech", Some(b.as_bytes()), Duration::from_secs(20)).unwrap();
+        (code, String::from_utf8_lossy(&out).to_string())
+    }
+
+    #[test]
+    fn speech_that_would_unload_a_model_goes_to_the_other_pc_if_the_user_wants() {
+        let (here, _, _) = model_server("here", 2);
+        let (there, _, _) = model_server("there", 2);
+        let (a, _) = tray("big", true, here);
+        let (b, b_at) = tray("other", false, 1);
+        with_voice(&a, "breeze", 1);
+        with_voice(&b, "breeze", there);
+        paired(&a, &b, &b_at);
+        lock(&a.settings).two_send = "busy".into(); // so only the setting can send it there
+        ask_status(&a, false);
+        // off, as it is at first: this PC would unload its model
+        let (_, p) = get(&a, "/x/plan?model=breeze");
+        assert!(p["on"].is_null() && p["would_unload"][0]["id"] == "big", "{p}");
+        lock(&a.settings).two_keep = true;
+        let (_, p) = get(&a, "/x/plan?model=breeze");
+        assert!(p["on"].is_string() && p["can_load"] == true && p["would_unload"].as_array().unwrap().is_empty(), "{p}");
+        let also = || a.models_json()["data"].as_array().unwrap().iter().find(|m| m["id"] == "breeze").unwrap()["also_on"].clone();
+        assert!(also().is_string());
+        assert!(a.models_json()["data"].as_array().unwrap().iter().filter(|m| m["kind"] == "text").all(|m| m.get("also_on").is_none()));
+        lock(&a.settings).two_keep = false;
+        assert!(also().is_null());
+        lock(&a.settings).two_keep = true;
+        lock(&a.text).health = Some(Server::Down);
+        assert!(also().is_null(), "nothing here would be unloaded");
+        lock(&a.text).health = Some(Server::Ready);
+        // the app says it's working: that keeps chats here, not this
+        lock(&a.sessions).insert("s".into(), Session { app: String::new(), until: Instant::now() + Duration::from_secs(60), pid: None, started: Instant::now() });
+        let (code, said) = speak(&a, "breeze");
+        assert!(code == 200 && said.starts_with("there got"), "{code} {said}");
+        assert_eq!(lock(&a.text).health, Some(Server::Ready), "the model here stays loaded");
+        // chat isn't touched by it, and neither is a PC that only serves
+        assert_eq!(get(&a, "/x/plan?model=big").1["on"], Value::Null);
+        lock(&a.settings).set_two_use(false);
+        assert!(get(&a, "/x/plan?model=breeze").1["on"].is_null());
+        lock(&a.settings).set_two_use(true);
+        // the other PC can't take it now: as ever
+        lock(&b.settings).two_paused = true;
+        ask_status(&a, false);
+        assert_eq!(get(&a, "/x/plan?model=breeze").1["would_unload"][0]["id"], "big");
+    }
+
+    #[test]
+    fn a_voice_only_there_is_listed_if_the_user_wants() {
+        let (there, _, _) = model_server("there", 2);
+        let (a, _) = tray("big", true, 1);
+        let (b, b_at) = tray("other", false, 1);
+        with_voice(&b, "breeze", there);
+        paired(&a, &b, &b_at);
+        ask_status(&a, false);
+        let listed = |all: &str| get(&a, all).1["data"].as_array().unwrap().iter().find(|m| m["id"] == "breeze").cloned();
+        assert!(listed("/v1/models?all=1").is_none());
+        assert_eq!((speak(&a, "breeze").0, get(&a, "/x/plan?model=breeze").0), (503, 404));
+        lock(&a.settings).two_keep = true;
+        let m = listed("/v1/models?all=1").expect("listed");
+        assert!(m["kind"] == "voice" && m["backend"] == "breeze" && m["on"].is_string() && m["available"] == true, "{m}");
+        assert!(listed("/v1/models").is_none(), "that's for chat models");
+        let v = get(&a, "/v1/audio/voices").1;
+        assert!(v["models"][0]["id"] == "breeze" && v["models"][0]["default"] == false && v["models"][0]["on"].is_string(), "{v}");
+        assert!(get(&a, "/x/plan?model=breeze").1["on"].is_string());
+        assert_eq!(get(&a, "/x/info?model=breeze").1["kind"], "voice");
+        let (code, said) = speak(&a, "breeze");
+        assert!(code == 200 && said.starts_with("there got"), "{code} {said}");
+        assert_eq!(speak(&a, "tts-1").0, 503, "it's never the default here");
+    }
+
+    #[test]
+    fn server_only_keeps_who_goes_first() {
+        let mut s = Settings::default();
+        assert!(!s.two_turns(), "this PC first");
+        s.set_two_use(false);
+        assert_eq!((s.two_mode(), s.two_turns()), ("server", false));
+        s.set_two_use(true);
+        assert_eq!((s.two_mode(), s.two_turns()), ("both", false));
+        s.set_two_mode("client");
+        s.set_two_use(false);
+        assert_eq!(s.two_mode(), "client", "a client always uses the other PC");
     }
 
     #[test]

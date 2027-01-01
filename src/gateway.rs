@@ -1448,6 +1448,11 @@ impl Hub {
             })
             .collect();
         let mut data = data;
+        for m in data.iter_mut().filter(|m| m["kind"] != "text") {
+            if let Some(pc) = m["id"].as_str().and_then(|id| self.also_on(id)) {
+                m["also_on"] = json!(pc);
+            }
+        }
         // each image workflow that says what it takes is a model of its own: "comfyui:quick"
         for s in services.iter().filter(|s| s.backend == "comfy") {
             let dir = lock(&self.settings).comfy_workflows.clone();
@@ -2250,6 +2255,9 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
         // speech, and speech to text: JSON or a form, passed on as it is
         ("POST", "/v1/audio/speech" | "/v1/audio/transcriptions") => {
             let (kind, none) = if path == "/v1/audio/speech" { ("voice", "no voice model is installed") } else { ("hearing", "no speech-to-text model is installed") };
+            if let Some(found) = hub.only_there(req.model().as_deref(), kind, &ask) {
+                return partner::there_only(hub, c, req, found, &ask);
+            }
             let Some(s) = hub.resolve_service(kind, req.model().as_deref()) else {
                 return (error(c, 503, none), String::new());
             };
@@ -2279,6 +2287,9 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
                 models.push(json!({ "id": s.id, "name": lock(&hub.settings).model_label(&s.id), "voices": v.len(), "default": s.id == lock(&hub.settings).default_voice }));
                 voices.extend(v.into_iter().map(|(id, about)| json!({ "id": id, "name": id, "model": s.id, "description": about })));
             }
+            let (v, m) = hub.more_voices(want.as_deref());
+            voices.extend(v);
+            models.extend(m);
             (respond(c, 200, &json!({ "voices": voices, "models": models })), String::new())
         }
         // how much memory there is, and how much a model could have
@@ -2296,7 +2307,7 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
         ("POST", "/v1/images/generations") => {
             let body = req.json();
             let s = hub.resolve_service("image", body["model"].as_str().and_then(|m| m.split(':').next()));
-            if s.is_none() && !hub.sends_all(&ask) {
+            if s.is_none() && !hub.sends_all(&ask) && hub.only_there(body["model"].as_str(), "image", &ask).is_none() {
                 return (error(c, 503, "no image app is set up"), String::new());
             }
             let name = s.as_ref().map(|s| s.id.clone()).unwrap_or_else(|| "a picture".into());
@@ -2418,6 +2429,9 @@ fn route(hub: &Arc<Hub>, c: &mut TcpStream, req: &Request, path: &str, app: &str
         // what loading a model would unload, and who'd be in the way
         ("GET", "/x/plan") => {
             let name = query(&req.target, "model").unwrap_or_default();
+            if let Some((id, v)) = hub.plan_there(&name, query(&req.target, "voice").filter(|v| !v.is_empty()), &ask) {
+                return (respond(c, 200, &v), id);
+            }
             let (base, workflow) = name.split_once(':').filter(|(b, _)| hub.service(b).is_some()).map(|(b, w)| (b.to_string(), Some(w.to_string()))).unwrap_or((name.clone(), None));
             let Some(id) = hub.resolve_known(&base) else {
                 return (error(c, 404, &format!("no model called {name}")), String::new());

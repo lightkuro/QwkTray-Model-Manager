@@ -30,6 +30,7 @@ Settings › Installs lists a few models that suit most PCs, and says how each f
 
 - **The first one** also brings llama.cpp, the program that runs it.
 - **Stop** keeps what's here. **Continue** goes on from there, also after a restart.
+- **Where downloads go:** at the end of the page, with Change and Open folder.
 - **Any other model:** paste a Hugging Face link, or type owner/model, and press Look. It needs GGUF files. Anyone can publish there, so pick makers you trust.
 - **Bigger models** go through Strata, a separate program that shares them between the graphics card and RAM. It's installed the first time you pick one.
 
@@ -66,7 +67,7 @@ http://127.0.0.1:8090/v1
 The small signs in Settings › Models show what each model can do: look at pictures, listen, use tools or think first.
 
 ## Context
-Context is how much text the model can keep in mind. More takes more memory and can slow it down. Change it on the panel's Settings › Models tab, or with the slider on the model's own page (Settings › Models, then click the model), which also shows the memory it takes. 64K means 65,536 tokens: 1K is 1,024 here.
+Context is how much text the model can keep in mind. More takes more memory and can slow it down. Change it for the model in use in the panel: the gear, then Models. **All its settings** there has a slider, which also shows the memory it takes, and **Chat models** lists the others. They're all in the settings window too (Settings › Models, then click the model). 64K means 65,536 tokens: 1K is 1,024 here.
 
 An app can load a chat model with more or less context than you set, if it fits. Your setting stays, and is used again once the model was unloaded. To not allow it, turn off **Apps can change a model's context** in Settings › Connections.
 
@@ -78,6 +79,7 @@ From then on, hover over Speed to see how close an answer came to it. The tile t
 ## Folders, pins and names
 - **Rename, pin, hide or move:** right-click a model in the list.
 - **Sort the list:** above it in Settings › Models, by name, size, context or speed. The arrow turns the order around.
+- **Where a model is:** click it in Settings › Models, then Open folder. QwkTray's own folder, with its settings and logs, opens from Settings › General.
 - **Model folders:** Settings › Models can add the models of other apps, like Jan's. Press Scan after you add new files.
 - **Basalt:** runs models in its own file format (`.basalt`). Download Basalt and set it up as its guide says, turn on Basalt models in Settings › Extensions, then choose its folder in Settings › Models and add a model file. It works with Basalt 0.11 and 0.12. Pick the build made for your graphics card; versions that need a model prepared by a program of their own don't work yet.
 - **Profiles:** the same model, set another way, like with a shorter context. Press New profile on its page and give it a name. A llama.cpp or Basalt model's profile is an entry of its own in the list, which apps can pick; it uses the same file, so it takes no disk space. A Strata model's profiles are on its page, and in the menu when you right-click it in the panel's list.
@@ -119,7 +121,9 @@ Experimental. Two PCs that both run QwkTray can work together. Each request runs
 The PCs share the work. Each runs what the other one asks for, beside its own.
 
 - **Who goes first:** with **This PC**, the other one gets the card only when nobody here used a model for a while, no app is waiting, no full-screen program runs and other programs leave enough memory. With **In turn**, its requests wait and run like those of any app here, and your default model makes room for them.
-- **Use the other PC too:** your requests can also run there. You choose when: when it should be done sooner, only when this PC is busy, or always. Turned off, this PC only serves the other one.
+- **Server only:** what's asked on this PC runs on its own card, and the other PC can still use it.
+- **Use the other PC:** with Server only off, your requests can also run there. You choose when: when it should be done sooner, only when this PC is busy, or always.
+- **Keep the loaded model:** off at first. Turned on, a picture or speech that would unload a model on this PC is made on the other one, if that one can take it then. Voice and image models only the other PC has are listed here too. QwkChat needs a version newer than 0.1.5 for this.
 - **Models it can use:** all of them, unless you pick. It isn't told about the ones you leave out. Once you pick some, models you add later aren't shared until you pick them too.
 - **Same model on both:** it has to be the same file, with at least as much context there. Otherwise the request stays here. Models only the other PC has are listed as "Name (on PC)".
 

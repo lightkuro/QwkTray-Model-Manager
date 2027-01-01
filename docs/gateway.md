@@ -6,7 +6,7 @@ the GPU is full. It can be turned off in Settings › Extensions. Nothing here i
 ## Models
 | Call | What |
 |---|---|
-| `GET /v1/models` | Text models. `?all=1` adds voice, image and speech-to-text models (`kind`: `voice`, `image`, `hearing`), each with `loaded`, `busy`, `vram_gb`, `ram_gb`, `last_app`, `last_used_s`. With multi-device sharing on, models only the paired PC has are listed too, with `on` (its name) and `available` (false: it isn't free now, and a request gets a 503 that says why) |
+| `GET /v1/models` | Text models. `?all=1` adds voice, image and speech-to-text models (`kind`: `voice`, `image`, `hearing`), each with `loaded`, `busy`, `vram_gb`, `ram_gb`, `last_app`, `last_used_s`. With multi-device sharing on, models only the paired PC has are listed too, with `on` (its name) and `available` (false: it isn't free now, and a request gets a 503 that says why). Those are chat models, and voice and image models too if the user turned on "Keep the loaded model". With that on, `also_on` (a PC's name) marks a voice or image model both PCs have: using it here would unload another model, and that PC would take it now (ComfyUI: with the default workflow) |
 | `GET /v1/models/<id>` | One of them |
 | `GET /x/busy?model=<id>` | Whether it's in use now: `busy`, `inflight` (requests running), `last_app`, `last_used_s` |
 | `GET /x/info?model=<id>` | What a model can do, without loading it: `ctx` and its limits ([below](#the-context-size)), `vision` (reads pictures), `audio` (hears sound; `null` when it can't be told), `thinking`, `sampling` |
@@ -43,6 +43,10 @@ for a person: the user can always let another app in from the panel.
 ## Look before you load
 - `GET /x/plan?model=<id>` → `would_unload` (each with `last_app`, `last_used_s`, `busy`), `waits_for` (apps in your way),
   `waits_at_most_s` (`null`: until they're done), or `can_load: false` with a `reason`
+  - `on` (a PC's name): a picture or speech would be made on the paired PC now, so nothing here is unloaded and `would_unload` is empty.
+    Don't unload your own model for it. Only when the user turned on "Keep the loaded model" (Settings › Multi-device).
+    With `can_load: false` too: only that PC has the model, and it can't take it now
+  - `&voice=<name>` for speech: a voice saved only on this PC keeps it here
 - `POST /x/load {"model": "…"}` loads the weights and returns when they're in memory. Add `"wait": false` to get `409` with the
   reason instead of waiting your turn.
 - `POST /x/unload {"model": "…"}`

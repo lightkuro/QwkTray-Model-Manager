@@ -155,6 +155,7 @@ What it comes back to is `Settings::rest`: `Ready`, `Standby` or `Offline`. For 
 Multi-device sharing is experimental and off by default. `partner.rs` has both sides; `link.rs` is the encrypted connection (Noise protocol).
 
 - **Asking side:** `try_there` calls `pick`, which wants a matching model there (`twin`) and estimates which PC finishes first (`seconds`, `better`). `go` and `dial` ask the peer to run it, then the request is proxied over that link. If the peer refuses, it runs here.
+- **Keep the loaded model** (`two_keep`, `Hub::keeps`): `pick` also says yes when a voice or image model here would evict another one. `more` then lists the other PC's voice and image models that aren't here (`not_here`), and `plan_there` answers `/x/plan` with `on`.
 - **Client Only** (`Hub::client`): `client_route` sends every app's request over before the usual routes see it. `place` finds the model there, and `go_or_wait` asks again while the other PC says `later`. `acquire` refuses apps' requests here, and `may_come_back` and `tick_loop` load nothing. With `two_fallback`, `sends_all` is off while the other PC can't be reached.
 - **In turn** (`Hub::serves`): `at_work` lets the other PC in whatever runs here, and its request takes a turn in the queue like any app's.
 - **Lending side:** `serve` calls `run_for`, which checks the path is in `WORK`, the model is shared, and the card is free (`at_work`, `makes_room`). It then passes the request to its own gateway on 127.0.0.1.

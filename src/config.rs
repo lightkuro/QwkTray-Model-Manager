@@ -656,6 +656,9 @@ pub struct Settings {
     /// a server that uses the other PC too sends a request there: sooner (when it's done sooner there) | busy (when this
     /// PC is busy) | always (whenever that one can)
     pub two_send: String,
+    /// a server that uses the other PC too: a picture or speech that would unload a model here is made there, if that PC can,
+    /// and its voice and image models are listed here
+    pub two_keep: bool,
     /// a client: wait while the other PC is busy (else the app is told), and run requests here while it can't be reached
     pub two_wait: bool,
     pub two_fallback: bool,
@@ -819,6 +822,7 @@ impl Default for Settings {
             two_first: String::new(),
             two_quiet_min: 1,
             two_send: "sooner".into(),
+            two_keep: false,
             two_wait: true,
             two_fallback: false,
             two_port: crate::gateway::partner::PORT,
@@ -962,6 +966,12 @@ impl Settings {
     pub fn set_two_mode(&mut self, mode: &str) {
         (self.two_lend, self.two_use) = (mode != "client", mode != "server");
         self.two_paused = false;
+    }
+
+    /// Server only, or not (a client always uses the other PC). Who goes first here stays as it was.
+    pub fn set_two_use(&mut self, on: bool) {
+        self.two_first = if self.two_turns() { "turns" } else { "here" }.into();
+        self.two_use = on || !self.two_lend;
     }
 
     /// Remember how fast a model's last answer was. True when that's news (to the whole tok/s).

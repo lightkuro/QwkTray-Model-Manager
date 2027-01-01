@@ -266,6 +266,14 @@ pub fn act(a: &mut App, what: &str, value: &str) {
             free_space(a);
             refresh(a);
         }),
+        "open" => {
+            // (made by the first download otherwise)
+            let dir = a.settings.models_dir.clone();
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => win::shell_open_path(&dir),
+                Err(e) => toast(a, &format!("Couldn't open {}: {e}", dir.display())),
+            }
+        }
         "dir" => toast(a, "Finish or delete the unfinished download first"),
         "runtime" => win::shell_open(get::RUNTIME_URL),
         _ => {}

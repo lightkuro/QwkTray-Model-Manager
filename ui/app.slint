@@ -474,6 +474,7 @@ export global Bridge {
     in property <bool> two-joining;
     // server (only lends) | client (only uses the other one) | both
     in property <bool> two-use;
+    in property <bool> two-keep;
     in property <bool> two-lan;
     in property <bool> two-turns;
     in property <int> two-quiet;
@@ -562,12 +563,32 @@ export global Bridge {
     in property <string> about-preset;
     in property <string> about-server;
     in property <string> about-strata;
+    in property <string> app-dir; // where the settings and logs are (on Windows the app too)
     in property <bool> appear: true;
     in property <string> toast;
     in-out property <string> view: "main";
     in-out property <string> tab: "general";
     // the flyout's quick settings tab: start, models, look or alerts
     in-out property <string> qtab: "start";
+    // what the Models tab opens beside the panel: switch | default | services | contexts | model ("": nothing)
+    in-out property <string> qpage;
+    in-out property <string> qback; // the list a model's settings were opened from
+    // it opens to the left of the panel, as the screen ends at the right
+    in property <bool> quick-left;
+    // opens it, or closes it when it's what is open
+    public function quick(page: string) {
+        qpage = qpage == page ? "" : page;
+        qback = "";
+        model-sel = "";
+    }
+    // the model in use (no name: none)
+    in property <ModelInfo> cur-info;
+    public function quick-model(id: string) {
+        qback = qpage == "services" || qpage == "contexts" ? qpage : "";
+        qpage = "model";
+        model-sel = id;
+        choose("quick-sel", id);
+    }
     in-out property <bool> menu-open;
     // the context slider's scale (ctxscale.rs): how many stops it has up to a model's limit, a stop's size, where a size is,
     // and a size in words ("64K") and digits ("65,536")
@@ -2144,7 +2165,8 @@ component ContextCard inherits Card {
 
 component ModelCtxRow inherits Rectangle {
     in property <ModelInfo> m;
-    in property <bool> link: true; // its name opens its settings (not on that page itself)
+    in property <bool> link: true; // its name opens its settings
+    in property <string> title;    // instead of the model's name
     property <bool> here: m.name == Bridge.model;
     property <string> ctx-text: m.ctx <= 0 ? "Default" : m.ctx >= 1048576 && Math.mod(m.ctx, 1048576) == 0 ? (m.ctx / 1048576) + "M" : Math.round(m.ctx / 1024) + "K";
     property <string> default-text: m.default-ctx <= 0 ? "" : m.default-ctx >= 1048576 && Math.mod(m.default-ctx, 1048576) == 0 ? (m.default-ctx / 1048576) + "M" : Math.round(m.default-ctx / 1024) + "K";
@@ -2162,9 +2184,9 @@ component ModelCtxRow inherits Rectangle {
             HorizontalLayout {
                 spacing: 4px;
                 Text {
-                    text: root.m.label;
-                    color: nm-ta.has-hover ? Theme.accent : root.m.hidden ? Theme.faint : Theme.text;
-                    font-weight: root.here ? 600 : 400;
+                    text: root.title != "" ? root.title : root.m.label;
+                    color: nm-ta.has-hover ? Theme.accent : root.m.hidden && root.title == "" ? Theme.faint : Theme.text;
+                    font-weight: root.title != "" ? 500 : root.here ? 600 : 400;
                     font-size: 12.5px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
@@ -2176,7 +2198,7 @@ component ModelCtxRow inherits Rectangle {
                 enabled: root.link;
                 tip: root.link ? root.m.label + "\nClick for its settings" : "";
                 mouse-cursor: root.link ? pointer : default;
-                clicked => { Bridge.choose("model-open", root.m.name); }
+                clicked => { Bridge.quick-model(root.m.name); }
             }
         }
         if Bridge.ctx-edit != root.m.name: VerticalLayout {
@@ -2256,7 +2278,7 @@ component Ability inherits Rectangle {
 
 // the voice, image and speech-to-text models, each with a button to load or unload it
 component ServiceList inherits Card {
-    in property <bool> details; // a click opens the model's settings beside the page
+    in property <bool> details; // a click opens the model's settings beside the page (else beside the panel)
     VerticalLayout {
         padding: 4px;
         for m in Bridge.services: Rectangle {
@@ -2267,7 +2289,7 @@ component ServiceList inherits Card {
                 mouse-cursor: pointer;
                 clicked => {
                     if root.details { Bridge.choose("model-sel", Bridge.model-sel == m.name ? "" : m.name); }
-                    else { Bridge.choose("model-open", m.name); }
+                    else { Bridge.quick-model(m.name); }
                 }
             }
             HorizontalLayout {
@@ -2383,7 +2405,8 @@ component DefaultPick inherits Rectangle {
 
 // the default chat model: which one, and what it does while no other is used
 component DefaultCard inherits Card {
-    property <bool> open; // the list to choose from
+    in property <bool> paged; // the list to choose from opens beside the panel
+    property <bool> open;     // or here
     VerticalLayout {
         Rectangle {
             height: 46px;
@@ -2399,7 +2422,7 @@ component DefaultCard inherits Card {
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
-                VerticalLayout { alignment: center; Chip { text: root.open ? "Close" : Bridge.default-name == "" ? "Choose…" : "Change…"; horizontal-stretch: 0; clicked => { root.open = !root.open; } } }
+                VerticalLayout { alignment: center; Chip { text: root.open ? "Close" : Bridge.default-name == "" ? "Choose…" : "Change…"; horizontal-stretch: 0; selected: root.paged && Bridge.qpage == "default"; clicked => { if root.paged { Bridge.quick("default"); } else { root.open = !root.open; } } } }
             }
         }
         if root.open: Divider { }
@@ -2532,44 +2555,550 @@ component ModelOutline inherits VerticalLayout {
     }
 }
 
+// everything there is to set for one model (Bridge.sel-info): beside the Models page, and beside the panel
+component ModelSettings inherits VerticalLayout {
+    in property <bool> busy;
+    in property <bool> titled; // with its name and a button to close it
+    callback refocus();
+    property <ModelInfo> m: Bridge.sel-info;
+    // another model picked, or its name changed: the box shows its name again
+    property <string> sel-id: m.name;
+    property <string> sel-label: m.label;
+    changed sel-id => { name-in.text = m.label; }
+    changed sel-label => { name-in.text = m.label; }
+    spacing: 10px;
+    if root.titled: HorizontalLayout {
+        height: 32px;
+        spacing: 6px;
+        Text { text: m.label; color: Theme.text; font-size: 15px; font-weight: 600; font-family: Bridge.title-font; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+        IconButton { icon: @image-url("icons/close.svg"); tip: "Close"; clicked => { Bridge.choose("model-sel", ""); } }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Text {
+            text: (m.kind == "voice" ? "Voice model · " : m.kind == "hearing" ? "Speech to text · " : m.kind == "image" ? "Image server · " : m.llama ? "llama.cpp · " : m.basalt.on ? "Basalt · " : "Strata preset · ") + m.name;
+            color: Theme.faint;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        if m.path != "" && m.installed: VerticalLayout { alignment: center; HelpDot { tip: "Where it is:\n" + m.path; } }
+        if m.installed && (m.external ? m.start-file != "" : m.path != ""): VerticalLayout { alignment: center; Chip { text: "Open folder"; horizontal-stretch: 0; clicked => { Bridge.choose("model-folder", m.name); } } }
+    }
+    if m.restart: Btn {
+        height: 32px;
+        icon: @image-url("icons/restart.svg");
+        text: "Restart to use it now";
+        tip: "It's running with the old setting";
+        clicked => { Bridge.action("restart"); }
+    }
+
+    Section { text: "NAME"; }
+    Rectangle {
+        height: 30px;
+        border-radius: 6px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: name-in.has-focus ? Theme.accent : Theme.border;
+        name-in := TextInput {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            vertical-alignment: center;
+            color: Theme.text;
+            font-size: 12.5px;
+            single-line: true;
+            text: m.label;
+            accepted => { Bridge.choose("rename", m.name + "\n" + self.text); root.refocus(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Chip { text: "Save name"; enabled: name-in.text != m.label; clicked => { Bridge.choose("rename", m.name + "\n" + name-in.text); root.refocus(); } }
+        if m.custom: Chip { text: "Use its own name"; clicked => { name-in.text = ""; Bridge.choose("rename", m.name + "\n"); } }
+    }
+
+    if m.kind == "text": Card {
+        SettingRow {
+            title: "Show in the model list";
+            on: !m.hidden;
+            enabled: true;
+            toggled(v) => { Bridge.choose("model-hide", m.name); }
+        }
+    }
+
+    if m.kind == "text": Section { text: "CONTEXT"; }
+    if m.kind == "text": ContextCard { m: m; }
+
+    if m.kind == "text": HorizontalLayout {
+        spacing: 6px;
+        Section { text: "BENCHMARK"; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout { alignment: center; HelpDot { tip: "How fast it answers with a small context (8K), to compare your own answers with. The test starts it with 8K, has it write a short text and then puts your context back. It takes about a minute, and apps wait meanwhile."; } }
+    }
+    if m.kind == "text": Card {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text { text: m.testing ? "Testing…" : m.tested == "" ? "Not tested yet" : m.tested; color: m.tested == "" ? Theme.muted : Theme.text; font-size: m.tested == "" || m.testing ? 12.5px : 16px; font-weight: 600; }
+                    if m.tested-note != "" && !m.testing: Text { text: m.tested-note; color: Theme.faint; font-size: 10.5px; overflow: elide; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Chip { text: m.tested == "" ? "Test speed" : "Test again"; horizontal-stretch: 0; enabled: !root.busy && !Bridge.tests-running; clicked => { Bridge.choose("speed-test", m.name); } }
+                }
+            }
+            if m.tested-now != "" && !m.testing: Text { text: m.tested-now; color: m.slowed ? Theme.amber : Theme.muted; font-size: 11.5px; wrap: word-wrap; }
+        }
+    }
+
+    if m.senses > 0: Card {
+        VerticalLayout {
+            SettingRow {
+                title: m.senses-title;
+                body: m.senses-note;
+                tip: "Off: it only reads text, and leaves more graphics memory for context.";
+                on: m.senses == 1;
+                toggled(v) => { Bridge.choose("model-senses", m.name); }
+            }
+            if m.senses == 1 && !m.basalt.on: Divider { }
+            if m.senses == 1 && !m.basalt.on: SettingRow {
+                title: "Keep it in normal RAM";
+                tip: "Frees graphics memory. Pictures take seconds longer.";
+                on: m.senses-ram;
+                toggled(v) => { Bridge.choose("model-senses-ram", m.name); }
+            }
+        }
+    }
+
+    if m.basalt.on: Card {
+        VerticalLayout {
+            SettingRow {
+                title: "Compact context";
+                body: m.basalt.other-kv == "" ? "" : "Set to " + m.basalt.other-kv + " in the settings file";
+                tip: "Keeps the context in 8-bit numbers instead of 16-bit ones. It takes about half the graphics memory, which leaves more for the model, and answers can differ slightly. It's used from the model's next start.";
+                on: m.basalt.compact;
+                toggled(v) => { Bridge.choose("model-compact", m.name); }
+            }
+            if m.basalt.drafters.length > 0: Divider { }
+            if m.basalt.drafters.length > 0: VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Drafter"; color: Theme.text; font-weight: 500; vertical-alignment: center; }
+                    VerticalLayout { alignment: center; HelpDot { tip: "A small helper inside the file that guesses the next words, which the model then checks: faster, with the same quality. This file has more than one. Which is faster depends on the model and the card: test the speed with each. It's used from the model's next start."; } }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for d in m.basalt.drafters: Chip {
+                        text: d.label;
+                        selected: m.basalt.drafter == d.key;
+                        clicked => { Bridge.choose("model-drafter", m.name + "|" + d.key); }
+                    }
+                }
+            }
+        }
+    }
+
+    if m.llama: Card {
+        VerticalLayout {
+            SettingRow {
+                title: "Experts in RAM";
+                tip: "For big mixture-of-experts models: part of the model stays in normal RAM, so it fits a smaller graphics card.";
+                on: m.moe;
+                toggled(v) => { Bridge.choose("model-moe", m.name); }
+            }
+            // when on: how many layers' experts go to RAM (the rest stay on the GPU)
+            if m.moe && m.layers > 0: moe-box := VerticalLayout {
+                property <int> n: m.moe-layers == 0 ? m.layers : m.moe-layers;
+                padding: 12px;
+                padding-top: 0px;
+                spacing: 8px;
+                property <int> now: ms.live ? ms.held + 1 : moe-box.n;
+                Divider { }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: (moe-box.now >= m.layers ? "All " + m.layers : moe-box.now + " of " + m.layers) + " layers"; color: Theme.text; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
+                    VerticalLayout { alignment: center; HelpDot { tip: "Layers whose experts stay in RAM; the rest go on the graphics card. Fewer is faster but takes more graphics memory. Suggested is what fits beside what's on the card now. It's used from the model's next start."; } }
+                    Rectangle { horizontal-stretch: 1; }
+                    if m.moe-suggest > 0 && m.moe-suggest < m.layers: Chip {
+                        text: "Suggested " + m.moe-suggest;
+                        horizontal-stretch: 0;
+                        selected: moe-box.n == m.moe-suggest;
+                        clicked => { Bridge.choose("model-moe-layers", m.name + "|" + m.moe-suggest); }
+                    }
+                }
+                ms := StepSlider {
+                    count: m.layers;
+                    at: min(moe-box.n, m.layers) - 1;
+                    picked(i) => { Bridge.choose("model-moe-layers", m.name + "|" + (i + 1 >= m.layers ? 0 : i + 1)); }
+                }
+                if m.mem-base > 0: Text {
+                    property <float> all: m.mem-base + (m.kv-full * m.ctx + m.kv-swa * min(m.ctx, m.kv-window)) / 1024 + (min(moe-box.n, m.layers) - moe-box.now) * m.layer-gb;
+                    text: "Total ~" + Bridge.gb(self.all) + (Bridge.card-gb > 0 ? " of " + round(Bridge.card-gb) : "") + " GB VRAM";
+                    color: Bridge.card-gb > 0 && self.all > Bridge.card-gb ? Theme.amber : Theme.muted;
+                    font-size: 11.5px;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+    }
+
+    // profiles: a llama.cpp or Basalt model's are entries of their own in the list, a Strata model's are kept here
+    if m.kind == "text": Card {
+        VerticalLayout {
+            padding: 4px;
+            HorizontalLayout {
+                padding: 8px;
+                spacing: 8px;
+                Text { text: "Profiles"; color: Theme.text; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+                if Bridge.naming != m.name: VerticalLayout { alignment: center; Chip { width: 108px; height: 28px; text: "New profile…"; clicked => { Bridge.naming = m.name; } } }
+                VerticalLayout { alignment: center; HelpDot { tip: m.llama || m.basalt.on ? "Adds an entry to the model list with its own name, context and settings. Apps can pick it like any other model. It uses the same file, so it takes no disk space."
+                    : "Keeps the settings above under a name, like fast or long. Click one to use it, or right-click the model in the panel's list."; } }
+            }
+            if Bridge.naming == m.name: HorizontalLayout {
+                padding: 8px;
+                padding-top: 0px;
+                spacing: 6px;
+                Rectangle {
+                    height: 28px;
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: Theme.card2;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+                    if np-in.text == "": Text { x: 8px; height: parent.height; vertical-alignment: center; text: m.llama || m.basalt.on ? "Name, like Bolt 8K" : "Name, like fast"; color: Theme.faint; font-size: 12px; }
+                    np-in := TextInput {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                        font-size: 12px;
+                        single-line: true;
+                        init => { self.focus(); }
+                        accepted => { if self.text != "" { Bridge.choose(m.llama || m.basalt.on ? "model-copy" : "setup-save", m.name + "|" + self.text); Bridge.naming = ""; root.refocus(); } }
+                    }
+                }
+                Chip { height: 28px; horizontal-stretch: 0; text: "Create"; enabled: np-in.text != ""; clicked => { np-in.accepted(); } }
+                Chip { height: 28px; horizontal-stretch: 0; text: "Cancel"; clicked => { Bridge.naming = ""; root.refocus(); } }
+            }
+            for u in m.setups: Rectangle {
+                height: 42px;
+                border-radius: 6px;
+                background: us-ta.has-hover ? Theme.hover : transparent;
+                us-ta := TouchArea { clicked => { Bridge.choose("setup-set", m.name + "|" + u.name); } }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 4px;
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text { text: u.name; color: Theme.text; font-weight: u.on ? 600 : 400; font-size: 12.5px; overflow: elide; }
+                        Text { text: u.detail; color: Theme.faint; font-size: 10.5px; overflow: elide; }
+                    }
+                    if u.on: Text { text: "✓"; color: Theme.accent; font-size: 14px; vertical-alignment: center; }
+                    VerticalLayout {
+                        alignment: center;
+                        RowIcon { icon: @image-url("icons/close.svg"); tip: "Delete this profile"; clicked => { Bridge.choose("setup-delete", m.name + "|" + u.name); } }
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 6px;
+        Section { text: m.cpu ? "LOADING" : "ON THE GPU"; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            HelpDot {
+                tip: m.cpu ? "Auto: loads when an app asks for it, and unloads when idle.\nKeep loaded: stays loaded.\nManual: apps can't load it, only you can.\nIt runs on the processor, so it's never in another model's way."
+                    : "Auto: loads when an app asks for it, and unloads when idle or when another model needs the room.\n"
+                    + (m.kind == "text" ? "Default: your everyday model. What it does while no other is used is set at the top of the Models page.\n" : "Keep loaded: stays loaded. Only a large model unloads it, and it comes back after.\n")
+                    + "Manual: apps can't load it, only you can.";
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        for p in [{key: "auto", label: "Auto"}, {key: "keep", label: m.kind == "text" ? "Default" : "Keep loaded"}, {key: "manual", label: "Manual"}]: Chip {
+            text: p.label;
+            selected: m.policy == p.key;
+            clicked => { Bridge.choose("policy", m.name + "|" + p.key); }
+        }
+    }
+    if !m.cpu: Card {
+        SettingRow {
+            title: "Large model";
+            body: m.vram;
+            tip: "Loading it unloads every other model first.";
+            on: m.large;
+            toggled(v) => { Bridge.choose("large", m.name); }
+        }
+    }
+    if m.external: HorizontalLayout {
+        spacing: 6px;
+        Section { text: "START AND CLOSE IT FOR ME"; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout { alignment: center; HelpDot { tip: "Pick the file you start it with (for SwarmUI, " + (Bridge.linux ? "launch-linux.sh" : "launch-windows.bat") + "). The tray runs it with no window when it's needed, and closes it when idle or when the tray quits. An app you started yourself is never closed."; } }
+    }
+    if m.external: HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Chip { text: m.start-file == "" ? "Choose its start file…" : "Change…"; clicked => { Bridge.choose("svc-start-file", m.name); } }
+        if m.start-file != "": Chip { text: "None"; clicked => { Bridge.choose("svc-start-none", m.name); } }
+    }
+    if m.external: Text {
+        text: m.start-file == "" ? "You start and close it yourself." : m.start-file;
+        color: Theme.faint;
+        font-size: 10.5px;
+        wrap: word-wrap;
+    }
+    if m.kind != "text": Section { text: m.kind == "image" && (!m.external || m.start-file != "") ? "CLOSE WHEN IDLE" : "UNLOAD WHEN IDLE"; }
+    if m.kind != "text": HorizontalLayout {
+        spacing: 6px;
+        for n in [5, 10, 30, 0]: Chip {
+            text: n == 0 ? "Never" : n + " min";
+            selected: m.idle == n;
+            clicked => { Bridge.choose("idle", m.name + "|" + n); }
+        }
+    }
+    if m.experts >= 0: HorizontalLayout {
+        spacing: 6px;
+        Section { text: "EXPERTS IN RAM"; vertical-alignment: center; horizontal-stretch: 1; }
+        VerticalLayout { alignment: center; HelpDot { tip: "How many of its 40 expert layers stay in normal RAM. More takes less graphics memory, but it speaks slower. It's used from its next load."; } }
+    }
+    if m.experts >= 0: Card {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 6px;
+            Text { text: (es.live ? es.held : m.experts) + " of 40 layers"; color: Theme.text; font-size: 12.5px; font-weight: 500; }
+            es := StepSlider { count: 41; at: m.experts; picked(i) => { Bridge.choose("experts", m.name + "|" + i); } }
+        }
+    }
+    if m.kind != "text" && !m.installed: Text {
+        text: "Not installed yet: " + m.path;
+        color: Theme.amber;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+    if m.kind != "text" && m.installed: HorizontalLayout {
+        alignment: start;
+        spacing: 6px;
+        Btn {
+            height: 30px;
+            preferred-width: 120px;
+            horizontal-stretch: 0;
+            icon: m.loaded ? @image-url("icons/stop.svg") : @image-url("icons/play.svg");
+            text: m.loaded ? "Unload" : "Load now";
+            kind: m.loaded ? "normal" : "primary";
+            tip: m.loaded ? "Free its memory now" : "Load it now (other models may unload to make room)";
+            clicked => { Bridge.choose(m.loaded ? "svc-unload" : "svc-load", m.name); }
+        }
+    }
+
+    if m.llama || m.basalt.on: HorizontalLayout {
+        alignment: start;
+        Btn {
+            height: 30px;
+            preferred-width: 130px;
+            horizontal-stretch: 0;
+            icon: @image-url("icons/close.svg");
+            text: "Remove";
+            kind: "danger";
+            tip: "Take it off the list (its file stays where it is)";
+            clicked => { Bridge.choose("model-remove", m.name); }
+        }
+    }
+}
+
+// a row that opens a list or settings beside the panel
+component QuickRow inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    in property <bool> on; // what it opens is open
+    callback clicked;
+    height: 36px;
+    border-radius: 6px;
+    background: root.on ? Theme.card2 : qr-ta.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+        Text { text: root.title; color: Theme.text; font-size: 12.5px; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        Text { text: root.note; color: Theme.faint; font-size: 11.5px; vertical-alignment: center; horizontal-stretch: 0; }
+        Text { text: Bridge.quick-left ? "‹" : "›"; color: root.on || qr-ta.has-hover ? Theme.accent : Theme.faint; font-size: 15px; vertical-alignment: center; horizontal-stretch: 0; }
+    }
+    qr-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// a model to choose, with a line about it
+component QuickPick inherits Rectangle {
+    in property <string> label;
+    in property <string> note;
+    in property <bool> on;
+    callback clicked;
+    height: root.note == "" ? 34px : 42px;
+    border-radius: 6px;
+    background: qk-ta.has-hover ? Theme.hover : transparent;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.label; color: Theme.text; font-size: 12.5px; font-weight: root.on ? 600 : 400; overflow: elide; }
+            if root.note != "": Text { text: root.note; color: Theme.faint; font-size: 11px; overflow: elide; }
+        }
+        if root.on: Text { text: "✓"; color: Theme.accent; font-size: 14px; vertical-alignment: center; }
+    }
+    qk-ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// the model in use: what it is, another one, its context, and the way to its other settings
+component CurrentCard inherits Card {
+    in property <string> state;
+    in property <color> tint;
+    property <ModelInfo> m: Bridge.cur-info;
+    VerticalLayout {
+        Rectangle {
+            height: 54px;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 9px;
+                VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: root.m.name == "" ? Theme.grey : root.tint; } }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 1px;
+                    Text { text: root.m.name == "" ? "No model yet" : root.m.label; color: root.m.name == "" ? Theme.muted : Theme.text; font-weight: 600; overflow: elide; }
+                    if root.m.name != "": Text { text: root.state + (root.m.short == "" ? "" : " · " + root.m.short); color: Theme.faint; font-size: 11px; overflow: elide; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Chip {
+                        text: Bridge.models.length == 0 ? "Get one…" : root.m.name == "" ? "Choose…" : "Change…";
+                        horizontal-stretch: 0;
+                        selected: Bridge.qpage == "switch";
+                        clicked => { if Bridge.models.length == 0 { Bridge.action("get"); } else { Bridge.quick("switch"); } }
+                    }
+                }
+            }
+        }
+        if root.m.name != "": Divider { }
+        if root.m.name != "": VerticalLayout {
+            padding: 4px;
+            ModelCtxRow { m: root.m; title: "Context"; link: false; }
+            QuickRow {
+                title: "All its settings";
+                on: Bridge.qpage == "model" && Bridge.model-sel == root.m.name;
+                clicked => { if self.on { Bridge.quick("model"); } else { Bridge.qpage = ""; Bridge.quick-model(root.m.name); } }
+            }
+        }
+    }
+}
+
+// the quick settings' Models tab. Its long lists open beside the panel (Bridge.qpage)
 component ModelsCard inherits VerticalLayout {
+    in property <string> state;
+    in property <color> tint;
+    property <bool> services: Bridge.ext-services && Bridge.services.length > 0;
     spacing: 6px;
+    Section { text: "MODEL IN USE"; }
+    CurrentCard { state: root.state; tint: root.tint; }
+    Rectangle { height: 4px; }
     HorizontalLayout {
         spacing: 6px;
         Section { text: "DEFAULT MODEL"; vertical-alignment: center; horizontal-stretch: 1; }
         VerticalLayout { alignment: center; HelpDot { tip: "Your everyday chat model: the one that comes back when no other is used."; } }
     }
-    DefaultCard { }
+    DefaultCard { paged: true; }
     Rectangle { height: 4px; }
     Section { text: "DEFAULT THINKING"; }
     ThinkingCard { }
-    if Bridge.ext-services && Bridge.services.length > 0: Rectangle { height: 4px; }
-    if Bridge.ext-services && Bridge.services.length > 0: Section { text: "VOICE, IMAGES & SPEECH TO TEXT"; }
-    if Bridge.ext-services && Bridge.services.length > 0: ServiceList { }
-    Rectangle { height: 4px; }
-    HorizontalLayout {
-        spacing: 6px;
-        Section { text: "DEFAULT CONTEXT"; vertical-alignment: center; horizontal-stretch: 1; }
-        VerticalLayout {
-            alignment: center;
-            HelpDot { tip: "Used the next time each model starts. More context takes more memory."; }
-        }
-        SortPick { }
-    }
-    Card {
+    if root.services || Bridge.models.length > 0: Rectangle { height: 4px; }
+    if root.services || Bridge.models.length > 0: Section { text: "OTHER MODELS"; }
+    if root.services || Bridge.models.length > 0: Card {
         VerticalLayout {
             padding: 4px;
-            if Bridge.models.length == 0: VerticalLayout {
-                padding: 8px;
-                Text { text: "No models in the list."; color: Theme.faint; font-size: 11.5px; }
+            if Bridge.models.length > 0: QuickRow {
+                title: "Chat models";
+                note: Bridge.models.length;
+                on: Bridge.qpage == "contexts" || Bridge.qback == "contexts";
+                clicked => { Bridge.quick("contexts"); }
             }
-            for m in Bridge.models: ModelCtxRow { m: m; }
+            if root.services: QuickRow {
+                title: "Voice, images & speech to text";
+                note: Bridge.gpu-chips.length > 0 ? Bridge.gpu-chips.length + " loaded" : Bridge.services.length;
+                on: Bridge.qpage == "services" || Bridge.qback == "services";
+                clicked => { Bridge.quick("services"); }
+            }
         }
     }
     HorizontalLayout {
         alignment: center;
         PageLink { page: "More model settings"; clicked => { Bridge.action("full:models"); } }
     }
+}
+
+// what the Models tab opened beside the panel
+component QuickPage inherits VerticalLayout {
+    in property <string> page;
+    in property <bool> busy;
+    callback refocus();
+    spacing: 8px;
+    alignment: start;
+    if root.page == "switch": Card {
+        VerticalLayout {
+            padding: 4px;
+            for m in Bridge.models: QuickPick {
+                label: m.label;
+                note: m.short;
+                on: m.name == Bridge.model;
+                clicked => { Bridge.qpage = ""; if m.name != Bridge.model { Bridge.choose("model", m.name); } }
+            }
+        }
+    }
+    if root.page == "default": Card {
+        VerticalLayout {
+            padding: 4px;
+            QuickPick { label: "None"; on: Bridge.default-id == ""; clicked => { Bridge.qpage = ""; Bridge.choose("default-model", ""); } }
+            for m in Bridge.all-models: QuickPick {
+                label: m.label;
+                note: m.short;
+                on: m.name == Bridge.default-id;
+                clicked => { Bridge.qpage = ""; Bridge.choose("default-model", m.name); }
+            }
+        }
+    }
+    if root.page == "services": ServiceList { }
+    if root.page == "contexts": HorizontalLayout {
+        spacing: 6px;
+        Section { text: "CONTEXT"; vertical-alignment: center; horizontal-stretch: 0; }
+        VerticalLayout { alignment: center; HelpDot { tip: "Used the next time each model starts. More context takes more memory."; } }
+        Rectangle { horizontal-stretch: 1; }
+        SortPick { }
+    }
+    if root.page == "contexts": Card {
+        VerticalLayout {
+            padding: 4px;
+            for m in Bridge.models: ModelCtxRow { m: m; }
+        }
+    }
+    if root.page == "model": ModelSettings { busy: root.busy; refocus => { root.refocus(); } }
 }
 
 // ---- the Look page's pictures: small drawings of each choice ----
@@ -3202,7 +3731,7 @@ component TwoMode inherits VerticalLayout {
                     : root.mode == "off" ? "Everything runs on this PC."
                     : root.mode == "client" ? "Everything runs on the other PC, nothing here."
                     : Bridge.two-use ? "The PCs share the work: each request runs on one of them."
-                    : "Runs the other PC's requests beside its own, and sends none there.";
+                    : "Server only: runs its own requests and the other PC's, and sends none there.";
                 color: Bridge.ext-gateway ? Theme.muted : Theme.amber;
                 font-size: 11.5px;
                 wrap: word-wrap;
@@ -3238,6 +3767,27 @@ component TwoServer inherits VerticalLayout {
     Section { text: "SERVER/CLIENT"; }
     Card {
         VerticalLayout {
+            SettingRow {
+                title: "Server only";
+                tip: "On: what's asked on this PC runs on this PC's own card, never on the other one. The other PC can still use this one.\n\nOff: requests from here can run on the other PC as well.";
+                on: !Bridge.two-use;
+                toggled(v) => { Bridge.toggle("two-use", !v); }
+            }
+            if Bridge.two-use: PickRow {
+                padding-top: 0px;
+                title: "Use the other PC";
+                tip: "When sooner: when it should be done first there. That counts loading, waiting and each PC's speed.\n\nWhen busy: when this PC is answering something else.\n\nAlways: whenever that PC can take it.\n\nA model that doesn't fit here goes there in any case.";
+                options: [{key: "sooner", label: "When sooner"}, {key: "busy", label: "When busy"}, {key: "always", label: "Always"}];
+                current: Bridge.two-send;
+                picked(k) => { Bridge.choose("two-send", k); }
+            }
+            if Bridge.two-use: SettingRow {
+                title: "Keep the loaded model";
+                tip: "On: a picture or speech that would unload a model here is made on the other PC, if that one can take it then. Voice and image models only the other PC has are listed here too.\n\nOff: only the choice above counts.";
+                on: Bridge.two-keep;
+                toggled(v) => { Bridge.toggle("two-keep", v); }
+            }
+            Divider { }
             PickRow {
                 title: "Who goes first";
                 tip: "This PC: the other one gets the card only while nobody here uses a model. A model you keep loaded stays.\n\nIn turn: its requests wait and run like those of any app here. Your default model makes room for them, and comes back after.";
@@ -3252,21 +3802,6 @@ component TwoServer inherits VerticalLayout {
                 options: [{key: "1", label: "1 min"}, {key: "5", label: "5 min"}, {key: "15", label: "15 min"}, {key: "30", label: "30 min"}];
                 current: "" + Bridge.two-quiet;
                 picked(k) => { Bridge.choose("two-quiet", k); }
-            }
-            Divider { }
-            SettingRow {
-                title: "Use the other PC too";
-                tip: "Your requests can run there as well. Off: this PC only serves the other one.";
-                on: Bridge.two-use;
-                toggled(v) => { Bridge.toggle("two-use", v); }
-            }
-            if Bridge.two-use: PickRow {
-                padding-top: 0px;
-                title: "Send it there";
-                tip: "When sooner: when it should be done first there. That counts loading, waiting and each PC's speed.\n\nWhen busy: when this PC is answering something else.\n\nAlways: whenever that PC can take it.\n\nA model that doesn't fit here goes there in any case.";
-                options: [{key: "sooner", label: "When sooner"}, {key: "busy", label: "When busy"}, {key: "always", label: "Always"}];
-                current: Bridge.two-send;
-                picked(k) => { Bridge.choose("two-send", k); }
             }
             Divider { }
             SettingRow {
@@ -3449,9 +3984,9 @@ export component PanelWindow inherits Window {
     background: Theme.bg;
     default-font-family: Bridge.font;
     default-font-size: 13px;
-    // the side panel: a model's details (Settings › Models) or the mini widget (Settings › Tray); in the panel, the open folder's models
+    // the side panel: a model's details (Settings › Models) or the mini widget (Settings › Tray); in the panel, what its Models tab opened
     property <string> side: Bridge.mini ? ""
-        : !full ? ""
+        : !full ? (Bridge.view != "settings" || Bridge.qtab != "models" ? "" : Bridge.qpage == "model" && Bridge.model-sel == "" ? Bridge.qback : Bridge.qpage)
         : Bridge.tab == "models" ? (Bridge.model-sel != "" ? "model" : "pick")
         : Bridge.tab == "icon" ? "widget" : "";
     out property <bool> side-open: side != "";
@@ -3464,8 +3999,16 @@ export component PanelWindow inherits Window {
     property <bool> looked; // the first-run page's button was used
     property <bool> gw-more; // Connections › Gateway: its privacy setting is open
     property <string> app-kind: "swarm"; // Extensions › Add an image app
-    property <length> side-w: full ? 300px : 280px;
-    property <length> main-h: full ? 760px : min(Bridge.max-h, side-open ? max(content.preferred-height, side-col.preferred-height) : content.preferred-height);
+    property <length> side-w: full ? 300px : 320px;
+    // the panel's settings: the top part stays while the rest scrolls, also beside it
+    property <bool> quick: !full && Bridge.view == "settings";
+    property <length> head: quick ? 98px : 0px;
+    property <length> side-head: full ? 0px : 54px;
+    property <bool> to-left: !full && Bridge.quick-left;
+    // the panel grows no longer than this: past it, it scrolls. What's beside it never makes it longer
+    property <length> cap: min(Bridge.max-h, 640px);
+    property <length> panel-h: min(cap, content.preferred-height + head);
+    property <length> main-h: full ? 760px : panel-h;
     width: full ? 1040px : Bridge.mini ? mw.preferred-width : 340px + (side-open ? side-w : 0px);
     height: full ? 760px : Bridge.mini ? mw.preferred-height : main-h;
     out property <float> preferred-h: full ? 760 : Bridge.mini ? mw.preferred-height / 1px : main-h / 1px;
@@ -3555,9 +4098,9 @@ export component PanelWindow inherits Window {
 
         Rectangle {
             visible: !Bridge.mini;
-            x: root.full ? root.nav-w : root.side-open && Bridge.side-left ? root.side-w : 0px;
+            x: root.full ? root.nav-w : root.side-open && root.to-left ? root.side-w : 0px;
             width: root.page-w;
-            height: root.full ? root.height : min(Bridge.max-h, content.preferred-height);
+            height: root.full ? root.height : root.panel-h;
             y: root.full || Bridge.appear ? 0px : 10px;
             opacity: root.full || Bridge.appear ? 1 : 0;
             animate y, opacity { duration: 220ms; easing: cubic-bezier(0.2, 0.85, 0.25, 1); }
@@ -3565,6 +4108,9 @@ export component PanelWindow inherits Window {
             property <string> showing: Bridge.view + Bridge.tab + Bridge.qtab;
             changed showing => { page.content-y = 0px; }
             page := Flickable {
+            y: root.head;
+            width: parent.width;
+            height: parent.height - root.head;
             interactive: false;
             content-width: root.page-w;
             content-height: content.preferred-height;
@@ -3573,6 +4119,7 @@ export component PanelWindow inherits Window {
                 width: root.page-w;
                 height: self.preferred-height;
                 padding: 14px;
+                padding-top: root.quick ? 0px : 14px;
                 spacing: 12px;
                 alignment: start;
 
@@ -3693,7 +4240,7 @@ export component PanelWindow inherits Window {
                                         height: 30px;
                                         icon: @image-url("icons/gear.svg");
                                         tip: "Settings";
-                                        clicked => { Bridge.menu-open = false; Bridge.view = "settings"; }
+                                        clicked => { Bridge.menu-open = false; Bridge.qpage = ""; Bridge.view = "settings"; }
                                     }
                                 }
                                 VerticalLayout {
@@ -3937,47 +4484,16 @@ export component PanelWindow inherits Window {
                 // ---------- settings view ----------
                 if root.full || Bridge.view == "settings": VerticalLayout {
                     spacing: 12px;
-                    if !root.full: Rectangle {
-                        height: settings-top.preferred-height;
-                        // drags the panel, like the main view's top
-                        TouchArea {
-                            mouse-cursor: Bridge.opt-movable ? MouseCursor.move : MouseCursor.default;
-                            pointer-event(e) => {
-                                if Bridge.opt-movable && e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
-                                    Bridge.drag();
-                                }
-                            }
-                        }
-                        settings-top := HorizontalLayout {
-                            spacing: 6px;
-                            IconButton {
-                                icon: @image-url("icons/back.svg");
-                                tip: "Back";
-                                clicked => { Bridge.view = "main"; Bridge.model-sel = ""; }
-                            }
-                            Text { text: "Settings"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; font-family: Bridge.title-font; horizontal-stretch: 1; }
-                            VerticalLayout {
-                                alignment: center;
-                                Chip { text: "All settings…"; horizontal-stretch: 0; clicked => { Bridge.action("full-settings"); } }
-                            }
-                        }
-                    }
-
                     // the flyout: the everyday settings; everything else is in the full settings window
                     // in tabs; where the full window has more of a tab's category, a link at the bottom opens that page
                     if !root.full: VerticalLayout {
                         spacing: 10px;
-                        TabStrip {
-                            tabs: [{key: "start", label: "Start"}, {key: "models", label: "Models"}, {key: "look", label: "Look"}, {key: "alerts", label: "Alerts"}];
-                            current: Bridge.qtab;
-                            picked(k) => { Bridge.qtab = k; }
-                        }
                         if Bridge.qtab == "start": VerticalLayout {
                             spacing: 6px;
                             SubHead { section: true; text: "STARTING"; page: "General"; padding-left: 4px; clicked => { Bridge.action("full:general"); } }
                             StartCard { }
                         }
-                        if Bridge.qtab == "models": ModelsCard { }
+                        if Bridge.qtab == "models": ModelsCard { state: root.s-label; tint: root.s-color; }
                         if Bridge.qtab == "look": LookCard { status-label: root.s-label; tint: root.s-color; }
                         if Bridge.qtab == "alerts": VerticalLayout {
                             spacing: 6px;
@@ -4171,6 +4687,7 @@ export component PanelWindow inherits Window {
                                         Text { text: Bridge.get-dir; color: Theme.text; font-size: 12.5px; overflow: elide; }
                                         if Bridge.get-free != "": Text { text: Bridge.get-free; color: Theme.muted; font-size: 11.5px; }
                                     }
+                                    VerticalLayout { alignment: center; Chip { text: "Open folder"; horizontal-stretch: 0; clicked => { Bridge.choose("get-open", ""); } } }
                                     VerticalLayout { alignment: center; Chip { text: "Change…"; horizontal-stretch: 0; enabled: Bridge.get-busy == ""; clicked => { Bridge.choose("get-dir", ""); } } }
                                 }
                             }
@@ -4457,6 +4974,25 @@ export component PanelWindow inherits Window {
                                     alignment: center;
                                     Btn { text: Bridge.update-button; enabled: Bridge.update-ready; horizontal-stretch: 0; preferred-width: 160px; clicked => { Bridge.action("update"); } }
                                 }
+                            }
+                        }
+                        Card {
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text { text: Bridge.linux ? "Settings folder" : "QwkTray's folder"; color: Theme.text; font-weight: 500; vertical-alignment: center; }
+                                        VerticalLayout { alignment: center; HelpDot { tip: Bridge.linux ? "All settings are here, in tray-settings.json. Quit QwkTray before you edit it." : "The app, its settings (tray-settings.json) and its logs are here. Quit QwkTray before you edit the settings file."; } }
+                                    }
+                                    Text { text: Bridge.app-dir; color: Theme.muted; font-size: 11.5px; overflow: elide; }
+                                }
+                                VerticalLayout { alignment: center; Chip { text: "Open folder"; horizontal-stretch: 0; clicked => { Bridge.action("app-folder"); } } }
                             }
                         }
                         HorizontalLayout { alignment: start; PageLink { page: "Find models and apps on this PC"; clicked => { root.looked = false; Bridge.action("welcome"); } } }
@@ -5171,9 +5707,52 @@ export component PanelWindow inherits Window {
             }
             PageBar {
                 x: parent.width - 13px;
-                height: parent.height;
+                y: root.head;
+                height: parent.height - root.head;
                 total: page.content-height;
                 pos <=> page.content-y;
+            }
+            // the settings' top stays while the rest scrolls: back, and the tabs
+            if root.quick: Rectangle {
+                y: 0px;
+                height: root.head;
+                background: Theme.bg;
+                // drags the panel, like the main view's top
+                TouchArea {
+                    height: 50px;
+                    y: 0px;
+                    mouse-cursor: Bridge.opt-movable ? MouseCursor.move : MouseCursor.default;
+                    pointer-event(e) => {
+                        if Bridge.opt-movable && e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            Bridge.drag();
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    x: 14px;
+                    y: 14px;
+                    width: parent.width - 28px;
+                    height: 32px;
+                    spacing: 6px;
+                    IconButton {
+                        icon: @image-url("icons/back.svg");
+                        tip: "Back";
+                        clicked => { Bridge.ctx-edit = ""; Bridge.naming = ""; Bridge.qpage = ""; Bridge.qback = ""; Bridge.model-sel = ""; Bridge.view = "main"; }
+                    }
+                    Text { text: "Settings"; color: Theme.text; font-size: 15px; font-weight: 600; vertical-alignment: center; font-family: Bridge.title-font; horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        Chip { text: "All settings…"; horizontal-stretch: 0; clicked => { Bridge.action("full-settings"); } }
+                    }
+                }
+                TabStrip {
+                    x: 14px;
+                    y: 56px;
+                    width: parent.width - 28px;
+                    tabs: [{key: "start", label: "Start"}, {key: "models", label: "Models"}, {key: "look", label: "Look"}, {key: "alerts", label: "Alerts"}];
+                    current: Bridge.qtab;
+                    picked(k) => { Bridge.ctx-edit = ""; Bridge.qpage = ""; Bridge.qback = ""; Bridge.model-sel = ""; Bridge.qtab = k; }
+                }
             }
         }
 
@@ -5212,22 +5791,22 @@ export component PanelWindow inherits Window {
 
         // ---------- side panel ----------
         if root.side-open: Rectangle {
-            x: root.full ? root.nav-w + root.page-w : Bridge.side-left ? 0px : 340px;
+            x: root.full ? root.nav-w + root.page-w : root.to-left ? 0px : 340px;
             width: root.side-w;
             height: root.height;
             background: Theme.card2.with-alpha(0.45);
             Rectangle {
-                x: Bridge.side-left ? parent.width - 1px : 0px;
+                x: root.to-left ? parent.width - 1px : 0px;
                 width: 1px;
                 background: Theme.border;
             }
         }
         side-page := Flickable {
             visible: root.side-open;
-            x: root.full ? root.nav-w + root.page-w : Bridge.side-left ? 0px : 340px;
-            y: 0px;
+            x: root.full ? root.nav-w + root.page-w : root.to-left ? 0px : 340px;
+            y: root.side-head;
             width: root.side-w;
-            height: root.full ? root.height : side-col.preferred-height;
+            height: root.height - root.side-head;
             interactive: false; // a slider in it is dragged, not the page
             // (a long file path in it asks for more width: without these it's centred in that, and cut off at the right)
             content-width: root.side-w;
@@ -5237,9 +5816,11 @@ export component PanelWindow inherits Window {
             width: root.side-w;
             height: self.preferred-height;
             padding: 14px;
+            padding-top: root.full ? 14px : 0px;
             spacing: 10px;
             alignment: start;
 
+            if !root.full && root.side != "": QuickPage { page: root.side; busy: root.busy; refocus => { fs.focus(); } }
             if root.side == "pick": ModelOutline { }
             if root.side == "widget": VerticalLayout {
                 spacing: 10px;
@@ -5333,376 +5914,60 @@ export component PanelWindow inherits Window {
                 }
             }
 
-            if root.side == "model": VerticalLayout {
-                property <ModelInfo> m: Bridge.sel-info;
-                // another model picked, or its name changed: the box shows its name again
-                property <string> sel-id: m.name;
-                property <string> sel-label: m.label;
-                changed sel-id => { name-in.text = m.label; }
-                changed sel-label => { name-in.text = m.label; }
-                spacing: 10px;
-                HorizontalLayout {
-                    height: 32px;
-                    spacing: 6px;
-                    Text { text: m.label; color: Theme.text; font-size: 15px; font-weight: 600; font-family: Bridge.title-font; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-                    IconButton { icon: @image-url("icons/close.svg"); tip: "Close"; clicked => { Bridge.choose("model-sel", ""); } }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: (m.kind == "voice" ? "Voice model · " : m.kind == "hearing" ? "Speech to text · " : m.kind == "image" ? "Image server · " : m.llama ? "llama.cpp · " : m.basalt.on ? "Basalt · " : "Strata preset · ") + m.name;
-                        color: Theme.faint;
-                        font-size: 11px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                    }
-                    if m.path != "" && m.installed: VerticalLayout { alignment: center; HelpDot { tip: "Where it is:\n" + m.path; } }
-                }
-                if m.restart: Btn {
-                    height: 32px;
-                    icon: @image-url("icons/restart.svg");
-                    text: "Restart to use it now";
-                    tip: "It's running with the old setting";
-                    clicked => { Bridge.action("restart"); }
-                }
-
-                Section { text: "NAME"; }
-                Rectangle {
-                    height: 30px;
-                    border-radius: 6px;
-                    background: Theme.card;
-                    border-width: 1px;
-                    border-color: name-in.has-focus ? Theme.accent : Theme.border;
-                    name-in := TextInput {
-                        x: 8px;
-                        width: parent.width - 16px;
-                        height: parent.height;
-                        vertical-alignment: center;
-                        color: Theme.text;
-                        font-size: 12.5px;
-                        single-line: true;
-                        text: m.label;
-                        accepted => { Bridge.choose("rename", m.name + "\n" + self.text); fs.focus(); }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    Chip { text: "Save name"; enabled: name-in.text != m.label; clicked => { Bridge.choose("rename", m.name + "\n" + name-in.text); fs.focus(); } }
-                    if m.custom: Chip { text: "Use its own name"; clicked => { name-in.text = ""; Bridge.choose("rename", m.name + "\n"); } }
-                }
-
-                if m.kind == "text": Card {
-                    SettingRow {
-                        title: "Show in the model list";
-                        on: !m.hidden;
-                        enabled: true;
-                        toggled(v) => { Bridge.choose("model-hide", m.name); }
-                    }
-                }
-
-                if m.kind == "text": Section { text: "CONTEXT"; }
-                if m.kind == "text": ContextCard { m: m; }
-
-                if m.kind == "text": HorizontalLayout {
-                    spacing: 6px;
-                    Section { text: "BENCHMARK"; vertical-alignment: center; horizontal-stretch: 1; }
-                    VerticalLayout { alignment: center; HelpDot { tip: "How fast it answers with a small context (8K), to compare your own answers with. The test starts it with 8K, has it write a short text and then puts your context back. It takes about a minute, and apps wait meanwhile."; } }
-                }
-                if m.kind == "text": Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 1;
-                                spacing: 1px;
-                                Text { text: m.testing ? "Testing…" : m.tested == "" ? "Not tested yet" : m.tested; color: m.tested == "" ? Theme.muted : Theme.text; font-size: m.tested == "" || m.testing ? 12.5px : 16px; font-weight: 600; }
-                                if m.tested-note != "" && !m.testing: Text { text: m.tested-note; color: Theme.faint; font-size: 10.5px; overflow: elide; }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Chip { text: m.tested == "" ? "Test speed" : "Test again"; horizontal-stretch: 0; enabled: !root.busy && !Bridge.tests-running; clicked => { Bridge.choose("speed-test", m.name); } }
-                            }
-                        }
-                        if m.tested-now != "" && !m.testing: Text { text: m.tested-now; color: m.slowed ? Theme.amber : Theme.muted; font-size: 11.5px; wrap: word-wrap; }
-                    }
-                }
-
-                if m.senses > 0: Card {
-                    VerticalLayout {
-                        SettingRow {
-                            title: m.senses-title;
-                            body: m.senses-note;
-                            tip: "Off: it only reads text, and leaves more graphics memory for context.";
-                            on: m.senses == 1;
-                            toggled(v) => { Bridge.choose("model-senses", m.name); }
-                        }
-                        if m.senses == 1 && !m.basalt.on: Divider { }
-                        if m.senses == 1 && !m.basalt.on: SettingRow {
-                            title: "Keep it in normal RAM";
-                            tip: "Frees graphics memory. Pictures take seconds longer.";
-                            on: m.senses-ram;
-                            toggled(v) => { Bridge.choose("model-senses-ram", m.name); }
-                        }
-                    }
-                }
-
-                if m.basalt.on: Card {
-                    VerticalLayout {
-                        SettingRow {
-                            title: "Compact context";
-                            body: m.basalt.other-kv == "" ? "" : "Set to " + m.basalt.other-kv + " in the settings file";
-                            tip: "Keeps the context in 8-bit numbers instead of 16-bit ones. It takes about half the graphics memory, which leaves more for the model, and answers can differ slightly. It's used from the model's next start.";
-                            on: m.basalt.compact;
-                            toggled(v) => { Bridge.choose("model-compact", m.name); }
-                        }
-                        if m.basalt.drafters.length > 0: Divider { }
-                        if m.basalt.drafters.length > 0: VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-                            HorizontalLayout {
-                                spacing: 6px;
-                                alignment: start;
-                                Text { text: "Drafter"; color: Theme.text; font-weight: 500; vertical-alignment: center; }
-                                VerticalLayout { alignment: center; HelpDot { tip: "A small helper inside the file that guesses the next words, which the model then checks: faster, with the same quality. This file has more than one. Which is faster depends on the model and the card: test the speed with each. It's used from the model's next start."; } }
-                            }
-                            HorizontalLayout {
-                                alignment: start;
-                                spacing: 6px;
-                                for d in m.basalt.drafters: Chip {
-                                    text: d.label;
-                                    selected: m.basalt.drafter == d.key;
-                                    clicked => { Bridge.choose("model-drafter", m.name + "|" + d.key); }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if m.llama: Card {
-                    VerticalLayout {
-                        SettingRow {
-                            title: "Experts in RAM";
-                            tip: "For big mixture-of-experts models: part of the model stays in normal RAM, so it fits a smaller graphics card.";
-                            on: m.moe;
-                            toggled(v) => { Bridge.choose("model-moe", m.name); }
-                        }
-                        // when on: how many layers' experts go to RAM (the rest stay on the GPU)
-                        if m.moe && m.layers > 0: moe-box := VerticalLayout {
-                            property <int> n: m.moe-layers == 0 ? m.layers : m.moe-layers;
-                            padding: 12px;
-                            padding-top: 0px;
-                            spacing: 8px;
-                            property <int> now: ms.live ? ms.held + 1 : moe-box.n;
-                            Divider { }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                Text { text: (moe-box.now >= m.layers ? "All " + m.layers : moe-box.now + " of " + m.layers) + " layers"; color: Theme.text; font-size: 12.5px; font-weight: 500; vertical-alignment: center; }
-                                VerticalLayout { alignment: center; HelpDot { tip: "Layers whose experts stay in RAM; the rest go on the graphics card. Fewer is faster but takes more graphics memory. Suggested is what fits beside what's on the card now. It's used from the model's next start."; } }
-                                Rectangle { horizontal-stretch: 1; }
-                                if m.moe-suggest > 0 && m.moe-suggest < m.layers: Chip {
-                                    text: "Suggested " + m.moe-suggest;
-                                    horizontal-stretch: 0;
-                                    selected: moe-box.n == m.moe-suggest;
-                                    clicked => { Bridge.choose("model-moe-layers", m.name + "|" + m.moe-suggest); }
-                                }
-                            }
-                            ms := StepSlider {
-                                count: m.layers;
-                                at: min(moe-box.n, m.layers) - 1;
-                                picked(i) => { Bridge.choose("model-moe-layers", m.name + "|" + (i + 1 >= m.layers ? 0 : i + 1)); }
-                            }
-                            if m.mem-base > 0: Text {
-                                property <float> all: m.mem-base + (m.kv-full * m.ctx + m.kv-swa * min(m.ctx, m.kv-window)) / 1024 + (min(moe-box.n, m.layers) - moe-box.now) * m.layer-gb;
-                                text: "Total ~" + Bridge.gb(self.all) + (Bridge.card-gb > 0 ? " of " + round(Bridge.card-gb) : "") + " GB VRAM";
-                                color: Bridge.card-gb > 0 && self.all > Bridge.card-gb ? Theme.amber : Theme.muted;
-                                font-size: 11.5px;
-                                horizontal-alignment: right;
-                            }
-                        }
-                    }
-                }
-
-                // profiles: a llama.cpp or Basalt model's are entries of their own in the list, a Strata model's are kept here
-                if m.kind == "text": Card {
-                    VerticalLayout {
-                        padding: 4px;
-                        HorizontalLayout {
-                            padding: 8px;
-                            spacing: 8px;
-                            Text { text: "Profiles"; color: Theme.text; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
-                            if Bridge.naming != m.name: VerticalLayout { alignment: center; Chip { width: 108px; height: 28px; text: "New profile…"; clicked => { Bridge.naming = m.name; } } }
-                            VerticalLayout { alignment: center; HelpDot { tip: m.llama || m.basalt.on ? "Adds an entry to the model list with its own name, context and settings. Apps can pick it like any other model. It uses the same file, so it takes no disk space."
-                                : "Keeps the settings above under a name, like fast or long. Click one to use it, or right-click the model in the panel's list."; } }
-                        }
-                        if Bridge.naming == m.name: HorizontalLayout {
-                            padding: 8px;
-                            padding-top: 0px;
-                            spacing: 6px;
-                            Rectangle {
-                                height: 28px;
-                                horizontal-stretch: 1;
-                                border-radius: 6px;
-                                background: Theme.card2;
-                                border-width: 1px;
-                                border-color: Theme.accent;
-                                if np-in.text == "": Text { x: 8px; height: parent.height; vertical-alignment: center; text: m.llama || m.basalt.on ? "Name, like Bolt 8K" : "Name, like fast"; color: Theme.faint; font-size: 12px; }
-                                np-in := TextInput {
-                                    x: 8px;
-                                    width: parent.width - 16px;
-                                    height: parent.height;
-                                    vertical-alignment: center;
-                                    color: Theme.text;
-                                    font-size: 12px;
-                                    single-line: true;
-                                    init => { self.focus(); }
-                                    accepted => { if self.text != "" { Bridge.choose(m.llama || m.basalt.on ? "model-copy" : "setup-save", m.name + "|" + self.text); Bridge.naming = ""; fs.focus(); } }
-                                }
-                            }
-                            Chip { height: 28px; horizontal-stretch: 0; text: "Create"; enabled: np-in.text != ""; clicked => { np-in.accepted(); } }
-                            Chip { height: 28px; horizontal-stretch: 0; text: "Cancel"; clicked => { Bridge.naming = ""; fs.focus(); } }
-                        }
-                        for u in m.setups: Rectangle {
-                            height: 42px;
-                            border-radius: 6px;
-                            background: us-ta.has-hover ? Theme.hover : transparent;
-                            us-ta := TouchArea { clicked => { Bridge.choose("setup-set", m.name + "|" + u.name); } }
-                            HorizontalLayout {
-                                padding-left: 8px;
-                                padding-right: 4px;
-                                spacing: 6px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 1;
-                                    Text { text: u.name; color: Theme.text; font-weight: u.on ? 600 : 400; font-size: 12.5px; overflow: elide; }
-                                    Text { text: u.detail; color: Theme.faint; font-size: 10.5px; overflow: elide; }
-                                }
-                                if u.on: Text { text: "✓"; color: Theme.accent; font-size: 14px; vertical-alignment: center; }
-                                VerticalLayout {
-                                    alignment: center;
-                                    RowIcon { icon: @image-url("icons/close.svg"); tip: "Delete this profile"; clicked => { Bridge.choose("setup-delete", m.name + "|" + u.name); } }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    Section { text: m.cpu ? "LOADING" : "ON THE GPU"; vertical-alignment: center; horizontal-stretch: 1; }
-                    VerticalLayout {
-                        alignment: center;
-                        HelpDot {
-                            tip: m.cpu ? "Auto: loads when an app asks for it, and unloads when idle.\nKeep loaded: stays loaded.\nManual: apps can't load it, only you can.\nIt runs on the processor, so it's never in another model's way."
-                                : "Auto: loads when an app asks for it, and unloads when idle or when another model needs the room.\n"
-                                + (m.kind == "text" ? "Default: your everyday model. What it does while no other is used is set at the top of the Models page.\n" : "Keep loaded: stays loaded. Only a large model unloads it, and it comes back after.\n")
-                                + "Manual: apps can't load it, only you can.";
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    for p in [{key: "auto", label: "Auto"}, {key: "keep", label: m.kind == "text" ? "Default" : "Keep loaded"}, {key: "manual", label: "Manual"}]: Chip {
-                        text: p.label;
-                        selected: m.policy == p.key;
-                        clicked => { Bridge.choose("policy", m.name + "|" + p.key); }
-                    }
-                }
-                if !m.cpu: Card {
-                    SettingRow {
-                        title: "Large model";
-                        body: m.vram;
-                        tip: "Loading it unloads every other model first.";
-                        on: m.large;
-                        toggled(v) => { Bridge.choose("large", m.name); }
-                    }
-                }
-                if m.external: HorizontalLayout {
-                    spacing: 6px;
-                    Section { text: "START AND CLOSE IT FOR ME"; vertical-alignment: center; horizontal-stretch: 1; }
-                    VerticalLayout { alignment: center; HelpDot { tip: "Pick the file you start it with (for SwarmUI, " + (Bridge.linux ? "launch-linux.sh" : "launch-windows.bat") + "). The tray runs it with no window when it's needed, and closes it when idle or when the tray quits. An app you started yourself is never closed."; } }
-                }
-                if m.external: HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    Chip { text: m.start-file == "" ? "Choose its start file…" : "Change…"; clicked => { Bridge.choose("svc-start-file", m.name); } }
-                    if m.start-file != "": Chip { text: "None"; clicked => { Bridge.choose("svc-start-none", m.name); } }
-                }
-                if m.external: Text {
-                    text: m.start-file == "" ? "You start and close it yourself." : m.start-file;
-                    color: Theme.faint;
-                    font-size: 10.5px;
-                    wrap: word-wrap;
-                }
-                if m.kind != "text": Section { text: m.kind == "image" && (!m.external || m.start-file != "") ? "CLOSE WHEN IDLE" : "UNLOAD WHEN IDLE"; }
-                if m.kind != "text": HorizontalLayout {
-                    spacing: 6px;
-                    for n in [5, 10, 30, 0]: Chip {
-                        text: n == 0 ? "Never" : n + " min";
-                        selected: m.idle == n;
-                        clicked => { Bridge.choose("idle", m.name + "|" + n); }
-                    }
-                }
-                if m.experts >= 0: HorizontalLayout {
-                    spacing: 6px;
-                    Section { text: "EXPERTS IN RAM"; vertical-alignment: center; horizontal-stretch: 1; }
-                    VerticalLayout { alignment: center; HelpDot { tip: "How many of its 40 expert layers stay in normal RAM. More takes less graphics memory, but it speaks slower. It's used from its next load."; } }
-                }
-                if m.experts >= 0: Card {
-                    VerticalLayout {
-                        padding: 12px;
-                        spacing: 6px;
-                        Text { text: (es.live ? es.held : m.experts) + " of 40 layers"; color: Theme.text; font-size: 12.5px; font-weight: 500; }
-                        es := StepSlider { count: 41; at: m.experts; picked(i) => { Bridge.choose("experts", m.name + "|" + i); } }
-                    }
-                }
-                if m.kind != "text" && !m.installed: Text {
-                    text: "Not installed yet: " + m.path;
-                    color: Theme.amber;
-                    font-size: 11px;
-                    wrap: word-wrap;
-                }
-                if m.kind != "text" && m.installed: HorizontalLayout {
-                    alignment: start;
-                    spacing: 6px;
-                    Btn {
-                        height: 30px;
-                        preferred-width: 120px;
-                        horizontal-stretch: 0;
-                        icon: m.loaded ? @image-url("icons/stop.svg") : @image-url("icons/play.svg");
-                        text: m.loaded ? "Unload" : "Load now";
-                        kind: m.loaded ? "normal" : "primary";
-                        tip: m.loaded ? "Free its memory now" : "Load it now (other models may unload to make room)";
-                        clicked => { Bridge.choose(m.loaded ? "svc-unload" : "svc-load", m.name); }
-                    }
-                }
-
-                if m.llama || m.basalt.on: HorizontalLayout {
-                    alignment: start;
-                    Btn {
-                        height: 30px;
-                        preferred-width: 130px;
-                        horizontal-stretch: 0;
-                        icon: @image-url("icons/close.svg");
-                        text: "Remove";
-                        kind: "danger";
-                        tip: "Take it off the list (its file stays where it is)";
-                        clicked => { Bridge.choose("model-remove", m.name); }
-                    }
-                }
-            }
+            if root.full && root.side == "model": ModelSettings { titled: true; busy: root.busy; refocus => { fs.focus(); } }
         }
         }
         PageBar {
             visible: root.side-open && side-page.content-height > side-page.height + 1px;
             x: side-page.x + root.side-w - 13px;
+            y: root.side-head;
             height: side-page.height;
             total: side-page.content-height;
             pos <=> side-page.content-y;
+        }
+
+        // beside the panel: what this is, and a way to close it. It stays while the list scrolls
+        if !root.full && root.side-open: Rectangle {
+            x: root.to-left ? 0px : 340px;
+            y: 0px;
+            width: root.side-w;
+            height: root.side-head;
+            TouchArea {
+                mouse-cursor: Bridge.opt-movable ? MouseCursor.move : MouseCursor.default;
+                pointer-event(e) => {
+                    if Bridge.opt-movable && e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        Bridge.drag();
+                    }
+                }
+            }
+            HorizontalLayout {
+                x: 14px;
+                y: 14px;
+                width: parent.width - 28px;
+                height: 32px;
+                spacing: 6px;
+                if root.side == "model" && Bridge.qback != "": IconButton {
+                    icon: @image-url("icons/back.svg");
+                    tip: "Back to the list";
+                    clicked => { Bridge.naming = ""; Bridge.qpage = Bridge.qback; Bridge.qback = ""; Bridge.model-sel = ""; }
+                }
+                Text {
+                    text: root.side == "switch" ? "Change the model" : root.side == "default" ? "Default model"
+                        : root.side == "services" ? "Voice, images & speech to text" : root.side == "contexts" ? "Chat models" : Bridge.sel-info.label;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    font-family: Bridge.title-font;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                IconButton {
+                    icon: @image-url("icons/close.svg");
+                    tip: "Close";
+                    clicked => { Bridge.ctx-edit = ""; Bridge.naming = ""; Bridge.qpage = ""; Bridge.qback = ""; Bridge.model-sel = ""; }
+                }
+            }
         }
 
         // ---------- model list ----------
@@ -5904,7 +6169,7 @@ export component PanelWindow inherits Window {
                             icon: @image-url("icons/voice.svg");
                             text: "Voice, images…";
                             trailing: "›";
-                            clicked => { Bridge.models-open = false; Bridge.qtab = "models"; Bridge.view = "settings"; }
+                            clicked => { Bridge.models-open = false; Bridge.qtab = "models"; Bridge.qpage = "services"; Bridge.view = "settings"; }
                         }
                         if Bridge.arranging: MenuItem {
                             icon: @image-url("icons/plus.svg");
@@ -5921,7 +6186,7 @@ export component PanelWindow inherits Window {
                             icon: @image-url("icons/voice.svg");
                             text: "Voice, images…";
                             trailing: "›";
-                            clicked => { Bridge.models-open = false; Bridge.qtab = "models"; Bridge.view = "settings"; }
+                            clicked => { Bridge.models-open = false; Bridge.qtab = "models"; Bridge.qpage = "services"; Bridge.view = "settings"; }
                         }
                     }
                     if Bridge.models.length <= 1: Text {

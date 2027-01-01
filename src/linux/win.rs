@@ -482,6 +482,11 @@ pub fn shell_open_path(p: &Path) {
     }
 }
 
+/// Open the folder a file is in.
+pub fn show_file(p: &Path) {
+    shell_open(&p.parent().unwrap_or(p).display().to_string());
+}
+
 /// How a script or a program is run.
 pub fn script(p: &Path) -> std::process::Command {
     std::process::Command::new(p)
